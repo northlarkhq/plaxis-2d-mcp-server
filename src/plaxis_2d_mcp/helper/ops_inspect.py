@@ -1,0 +1,280 @@
+"""Reading the model: phases, materials, objects, any property, at any phase."""
+
+from .errors import HelperError
+from .session import READ
+from . import values as v
+
+# kind -> PLAXIS collections holding it (anchors and embedded beams come in two collections each)
+COLLECTIONS = {
+    "point": ("Points",),
+    "line": ("Lines",),
+    "polygon": ("Polygons",),
+    "borehole": ("Boreholes",),
+    "soil_layer": ("Soillayers",),
+    "soil": ("Soils",),
+    "plate": ("Plates",),
+    "geogrid": ("Geogrids",),
+    "anchor": ("NodeToNodeAnchors", "FixedEndAnchors"),
+    "embedded_beam": ("EmbeddedBeamRows", "EmbeddedBeams"),
+    "interface": ("Interfaces",),
+    "line_load": ("LineLoads",),
+    "point_load": ("PointLoads",),
+    "flow_bc": ("GroundwaterFlowBCs",),
+    "line_displacement": ("LineDisplacements",),
+    "water_level": ("WaterLevels", "UserWaterLevels", "BoreholeWaterLevels"),
+}
+STAGED_HINT = ("Active", "Material", "Conditions", "Behaviour", "Href", "LoadFactorLabel")
+_PHASE_STATUS = {0: "not calculated", 1: "calculated", 2: "failed"}
+
+
+def _items(g, collections):
+    for collection in collections:
+        try:
+            items = list(getattr(g, collection))
+        except Exception:
+            continue
+        for index, item in enumerate(items):
+            yield collection, index, item
+
+
+def water_conditions(g):
+    """Water conditions are not a collection: each soil cluster Soil_a_b has WaterConditions_a_b."""
+
+    for index, soil in enumerate(list(v.get(g, "Soils") or [])):
+        name = v.name_of(soil) or ""
+        if not name.startswith("Soil_"):
+            continue
+        try:
+            yield "Soils->WaterConditions", index, getattr(g, "WaterConditions_" + name[len("Soil_"):])
+        except Exception:
+            continue
+
+
+def objects_of(g, kind):
+    if kind == "water_conditions":
+        return list(water_conditions(g))
+    if kind not in COLLECTIONS:
+        raise HelperError("INVALID_ARGUMENT", "Unknown kind %r; use one of %s, water_conditions."
+                          % (kind, ", ".join(sorted(COLLECTIONS))))
+    return list(_items(g, COLLECTIONS[kind]))
+
+
+def bounding_box(obj):
+    """{xmin, xmax, ymin, ymax}. PLAXIS 2024 gives an object with xMin..yMax; older builds a text."""
+
+    box = v.get(obj, "BoundingBox")
+    if box is None:
+        for parent_name in ("Parent", "CutObject"):
+            parent = v.get(obj, parent_name)
+            if parent is not None and not isinstance(parent, (str, int, float, bool)):
+                box = v.get(parent, "BoundingBox")
+                if box is not None:
+                    break
+    if box is None:
+        x, y = v.get(obj, "x"), v.get(obj, "y")
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            return {"xmin": float(x), "xmax": float(x), "ymin": float(y), "ymax": float(y)}
+        return None
+    if isinstance(box, str):
+        numbers = [float(n) for n in __import__("re").findall(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", box)]
+        if len(numbers) >= 4:
+            return {"xmin": numbers[0], "ymin": numbers[1], "xmax": numbers[-2], "ymax": numbers[-1]}
+        return None
+    out = {}
+    for key, name in (("xmin", "xMin"), ("xmax", "xMax"), ("ymin", "yMin"), ("ymax", "yMax")):
+        value = v.get(box, name)
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return None
+        out[key] = float(value)
+    return out
+
+
+def _within(box, x_range, y_range, mode):
+    if not x_range and not y_range:
+        return True
+    if not box:
+        return False
+    tolerance = 1e-3
+    for (lo, hi), (bmin, bmax) in ((x_range or (None, None), (box["xmin"], box["xmax"])),
+                                   (y_range or (None, None), (box["ymin"], box["ymax"]))):
+        if lo is None:
+            continue
+        lo, hi = min(lo, hi), max(lo, hi)
+        if mode == "inside" and (bmin < lo - tolerance or bmax > hi + tolerance):
+            return False
+        if mode == "intersects" and (bmax < lo - tolerance or bmin > hi + tolerance):
+            return False
+    return True
+
+
+def find_phase(g, name):
+    if isinstance(name, int):
+        try:
+            return list(g.Phases)[name]
+        except Exception:
+            raise HelperError("NOT_FOUND", "There is no phase number %d in the list." % name)
+    try:
+        return getattr(g, name)
+    except Exception:
+        pass
+    for phase in list(g.Phases):
+        if v.name_of(phase) == name or v.plain(v.get(phase, "Identification")) == name:
+            return phase
+    raise HelperError("NOT_FOUND", "No phase %r. list_phases shows the names." % name)
+
+
+def list_phases(s, args):
+    phases = []
+    for index, phase in enumerate(list(s.g.Phases)):
+        row = {"index": index, "name": v.name_of(phase), "identification": v.plain(v.get(phase, "Identification")),
+               "number": v.plain(v.get(phase, "Number"))}
+        if s.program == "input":
+            parent = v.get(phase, "PreviousPhase")
+            code = v.plain(v.get(phase, "CalculationResult"))
+            row.update({"previous_phase": v.name_of(parent), "calculation_result": code,
+                        "status": _PHASE_STATUS.get(code, code),
+                        "should_calculate": v.plain(v.get(phase, "ShouldCalculate"))})
+            approach = v.get(phase, "DesignApproach")
+            if approach is not None:
+                row["design_approach"] = v.name_of(approach)
+        else:
+            try:
+                steps = len(phase.Steps)
+            except Exception:
+                steps = None
+            row.update({"step_count": steps, "has_results": bool(steps)})
+            settings = v.get(phase, "InputSettings")
+            if settings is not None:
+                approach = v.plain(v.get(settings, "DesignApproachID"))
+                if approach:
+                    row["design_approach"] = approach
+        phases.append(row)
+    out = {"count": len(phases), "phases": phases}
+    if s.program == "output":
+        out["note"] = ("PLAXIS Output does not expose a phase's parent or calculation status; use target \"input\" "
+                       "for the phase chain.")
+    return out
+
+
+def list_materials(s, args):
+    rows = []
+    for material in list(v.get(s.g, "Materials") or []):
+        row = {"name": v.name_of(material), "identification": v.plain(v.get(material, "Identification")),
+               "type": v.plain(v.get(material, "TypeName"))}
+        for key, name in (("model", "SoilModel"), ("drainage", "DrainageType")):
+            value = v.shown(material, name)
+            if value is not None:
+                row[key] = value
+        rows.append(row)
+    return {"count": len(rows), "materials": rows}
+
+
+def inspect(s, args):
+    path = args.get("path") or ""
+    target = s.g if not path else v.resolve(s.g, path)
+    out = v.describe(target, limit=int(args.get("limit") or 80))
+    out["path"] = path or "(the model)"
+    return out
+
+
+def list_members(s, args):
+    path = args.get("path") or ""
+    target = s.g if not path else v.resolve(s.g, path)
+    names = v.members(target)
+    properties = [n for n in names if n[:1].isupper()]
+    commands = [n for n in names if n[:1].islower()]
+    return {"path": path or "(the model)", "properties": properties, "commands": commands}
+
+
+def read_values(s, args):
+    """Several properties of several objects, optionally at one or more phases (staged values)."""
+
+    paths = args.get("paths") or []
+    properties = args.get("properties") or []
+    phase_names = args.get("phases") or []
+    if not paths or not properties:
+        raise HelperError("INVALID_ARGUMENT", "paths and properties are both required.")
+    phases = [find_phase(s.g, p) for p in phase_names]
+    rows = []
+    for path in paths:
+        row = {"path": path}
+        try:
+            obj = v.resolve(s.g, path)
+        except HelperError as exc:
+            row["error"] = exc.message
+            rows.append(row)
+            continue
+        values = {}
+        for prop in properties:
+            try:
+                if phases:
+                    values[prop] = [v.staged_value(obj, prop, ph) for ph in phases]
+                else:
+                    target = v.resolve(obj, prop)
+                    values[prop] = v.plain(target)
+            except HelperError as exc:
+                values[prop] = {"error": exc.message}
+        row["values"] = values
+        rows.append(row)
+    out = {"properties": properties, "rows": rows}
+    if phases:
+        out["phases"] = [v.name_of(p) for p in phases]
+        out["note"] = ("A null staged value is not set in that phase: PLAXIS uses the value of the phase's "
+                       "PreviousPhase.")
+    return out
+
+
+def list_objects(s, args):
+    kind = args.get("kind")
+    phase = find_phase(s.g, args["phase"]) if args.get("phase") is not None else None
+    x_range, y_range = args.get("x_range"), args.get("y_range")
+    mode = args.get("mode") or "inside"
+    offset, limit = int(args.get("offset") or 0), int(args.get("limit") or 200)
+    compact = bool(args.get("compact"))
+    rows = []
+    windowed = bool(x_range or y_range)
+    for collection, index, item in objects_of(s.g, kind):
+        box = bounding_box(item) if windowed else None  # without a window, boxes only for the page shown
+        if windowed and not _within(box, x_range, y_range, mode):
+            continue
+        rows.append((collection, index, item, box))
+    page = [(c, i, item, box if (windowed or compact) else bounding_box(item))
+            for c, i, item, box in rows[offset: offset + limit]]
+    objects = []
+    for collection, index, item, box in page:
+        entry = {"name": v.name_of(item)}
+        if not compact:
+            entry["collection"] = collection
+            ident = v.plain(v.get(item, "Identification"))
+            if ident and ident != entry["name"]:
+                entry["identification"] = ident
+        if box and not compact:
+            entry["bbox"] = box
+        if phase is not None:
+            for prop in STAGED_HINT:
+                if v.member(item, prop)[0]:
+                    try:
+                        entry[prop] = v.staged_value(item, prop, phase)
+                    except HelperError:
+                        pass
+        elif not compact:
+            material = v.get(item, "Material")
+            if material is not None:
+                entry["material"] = v.plain(material)
+        objects.append(entry)
+    more = offset + len(objects) < len(rows)
+    out = {"kind": kind, "count": len(rows), "offset": offset, "returned": len(objects), "objects": objects,
+           "next_offset": offset + len(objects) if more else None}
+    if phase is not None:
+        out["phase"] = v.name_of(phase)
+    if not rows:
+        out["note"] = ("None found. Some collections exist only in certain modes (e.g. boreholes in soil mode) "
+                       "or once the model has such an object.")
+    return out
+
+
+def register(s):
+    for name, func in (("list_phases", list_phases), ("list_materials", list_materials), ("inspect", inspect),
+                       ("list_members", list_members), ("read_values", read_values),
+                       ("list_objects", list_objects)):
+        s.register(name, func, READ)

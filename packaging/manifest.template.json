@@ -1,0 +1,83 @@
+{
+  "manifest_version": "0.4",
+  "name": "plaxis-2d",
+  "display_name": "PLAXIS 2D",
+  "version": "{{version}}",
+  "description": "Unofficial extension to work with PLAXIS 2D Input and Output: models, staged construction, calculation, results, exports and plots.",
+  "long_description": "Lets Claude drive PLAXIS 2D through its remote scripting servers: inspect and change models, stage construction phases, check the phase chain and design approaches, mesh and calculate with live progress, then read results in PLAXIS Output (wall forces with envelopes, displacements, values along lines, curves), export CSV tables and plot images.\n\nNeeds PLAXIS 2D (2024 or later) on this computer, with the remote scripting server switched on in PLAXIS Input and Output (Expert > Configure remote scripting server). Claude Desktop sets up the server's Python, including PLAXIS's scripting package, by itself on first start (internet is needed once). Nothing else has to be installed; PLAXIS's own Python Distribution is used when present.\n\nUnofficial: not made, endorsed or supported by Bentley Systems or Seequent. PLAXIS is a trademark of its owner.",
+  "author": {
+    "name": "tresca",
+    "url": "https://github.com/northlarkhq"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/northlarkhq/plaxis-2d-mcp-server"
+  },
+  "homepage": "https://github.com/northlarkhq/plaxis-2d-mcp-server",
+  "documentation": "https://github.com/northlarkhq/plaxis-2d-mcp-server#readme",
+  "support": "https://github.com/northlarkhq/plaxis-2d-mcp-server/issues",
+  "icon": "icon.png",
+  "license": "MIT",
+  "keywords": ["plaxis", "plaxis 2d", "geotechnical", "finite element", "excavation", "retaining wall", "eurocode 7"],
+  "server": {
+    "type": "uv",
+    "entry_point": "server/main.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": ["run", "--directory", "${__dirname}", "server/main.py"],
+      "env": {
+        "PLAXIS_2D_MCP_COPY_HELPER": "1",
+        "PLAXIS_INPUT_PORT": "${user_config.input_port}",
+        "PLAXIS_INPUT_PASSWORD": "${user_config.input_password}",
+        "PLAXIS_OUTPUT_PORT": "${user_config.output_port}",
+        "PLAXIS_OUTPUT_PASSWORD": "${user_config.output_password}",
+        "PLAXIS_WORKDIR": "${user_config.workdir}"
+      }
+    }
+  },
+  "tools": "{{tools}}",
+  "compatibility": {
+    "platforms": ["win32"]
+  },
+  "user_config": {
+    "input_port": {
+      "type": "number",
+      "title": "PLAXIS Input port",
+      "description": "Open PLAXIS Input and go to Expert > Configure remote scripting server. Enter the port shown there (PLAXIS suggests 10000), and make sure the server is switched on.",
+      "default": 10000,
+      "min": 1,
+      "max": 65535,
+      "required": true
+    },
+    "input_password": {
+      "type": "string",
+      "title": "PLAXIS Input password",
+      "description": "Open PLAXIS Input and go to Expert > Configure remote scripting server. Enter the password set there, exactly as typed (it is case-sensitive).",
+      "sensitive": true,
+      "required": true
+    },
+    "output_port": {
+      "type": "number",
+      "title": "PLAXIS Output port",
+      "description": "Open PLAXIS Output and go to Expert > Configure remote scripting server. Enter the port shown there (PLAXIS suggests 10001; it must differ from Input's port), and make sure the server is switched on.",
+      "default": 10001,
+      "min": 1,
+      "max": 65535,
+      "required": true
+    },
+    "output_password": {
+      "type": "string",
+      "title": "PLAXIS Output password",
+      "description": "Open PLAXIS Output and go to Expert > Configure remote scripting server. Enter the password set there, exactly as typed (it is case-sensitive).",
+      "sensitive": true,
+      "required": true
+    },
+    "workdir": {
+      "type": "directory",
+      "title": "Working folder",
+      "description": "Where exports, plots and saved copies go (and where relative paths point). ${DOCUMENTS} means your Documents folder. The extension writes only here and in the folders of projects it opens.",
+      "default": "${DOCUMENTS}/PLAXIS 2D MCP",
+      "required": false
+    }
+  }
+}

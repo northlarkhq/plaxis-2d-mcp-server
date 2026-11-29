@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "plaxis-2d-mcp-server"
+version = "0.1.0"
+description = "Unofficial MCP server that lets an AI assistant drive PLAXIS 2D Input and Output through their remote scripting servers."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "tresca" }]
+keywords = ["plaxis", "geotechnical", "mcp", "model-context-protocol", "finite-element"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: Microsoft :: Windows",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "mcp>=1.26,<2",
+    "pydantic>=2.7",
+    # PLAXIS's scripting package from PyPI, used when PLAXIS's own Python Distribution is not found;
+    # setuptools provides the distutils it still imports on Python 3.12+.
+    "plxscripting>=1.0.4",
+    "setuptools",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+plaxis-2d-mcp-server = "plaxis_2d_mcp.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/plaxis_2d_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
