@@ -173,6 +173,9 @@ def inspect(s, args):
     path = args.get("path") or ""
     target = s.g if not path else v.resolve(s.g, path)
     out = v.describe(target, limit=int(args.get("limit") or 80))
+    if path and out["ref"] is None and (v.is_staged(target) or set(out["properties"]) <= {"value"}):
+        # the path ends at a property (e.g. "GWFlowBaseBC_3.h_start"), not at an object
+        out = v.describe_value(target)
     out["path"] = path or "(the model)"
     return out
 
@@ -180,10 +183,16 @@ def inspect(s, args):
 def list_members(s, args):
     path = args.get("path") or ""
     target = s.g if not path else v.resolve(s.g, path)
-    names = v.members(target)
-    properties = [n for n in names if n[:1].isupper()]
-    commands = [n for n in names if n[:1].islower()]
-    return {"path": path or "(the model)", "properties": properties, "commands": commands}
+    if not path:  # the model: thousands of objects; its members split by case as PLAXIS names them
+        names = v.members(target)
+        return {"path": "(the model)", "properties": [n for n in names if n[:1].isupper()],
+                "commands": [n for n in names if n[:1].islower()]}
+    properties, commands, staged = v.split_members(target)
+    out = {"path": path, "properties": properties, "commands": commands}
+    if staged:
+        out["staged"] = staged
+        out["staged_note"] = v.STAGED_NOTE
+    return out
 
 
 def read_values(s, args):
@@ -231,7 +240,7 @@ def list_objects(s, args):
     mode = args.get("mode") or "inside"
     offset, limit = int(args.get("offset") or 0), int(args.get("limit") or 200)
     compact = bool(args.get("compact"))
-    rows = []
+    rows, parents = [], {}
     windowed = bool(x_range or y_range)
     for collection, index, item in objects_of(s.g, kind):
         box = bounding_box(item) if windowed else None  # without a window, boxes only for the page shown
@@ -251,12 +260,7 @@ def list_objects(s, args):
         if box and not compact:
             entry["bbox"] = box
         if phase is not None:
-            for prop in STAGED_HINT:
-                if v.member(item, prop)[0]:
-                    try:
-                        entry[prop] = v.staged_value(item, prop, phase)
-                    except HelperError:
-                        pass
+            entry.update(staged_entry(kind, item, phase, parents))
         elif not compact:
             material = v.get(item, "Material")
             if material is not None:
@@ -267,9 +271,56 @@ def list_objects(s, args):
            "next_offset": offset + len(objects) if more else None}
     if phase is not None:
         out["phase"] = v.name_of(phase)
+        out["note"] = ("Staged values set in this phase; null = not set here, PLAXIS uses the PreviousPhase's value. "
+                       "Values the object's Behaviour or Distribution does not use are left out.")
+        if kind == "flow_bc":
+            out["flow_note"] = ("start/end give the segment's start and end points: h_start applies at start, "
+                                "h_end at end (Distribution \"Start/end values\").")
     if not rows:
         out["note"] = ("None found. Some collections exist only in certain modes (e.g. boreholes in soil mode) "
                        "or once the model has such an object.")
+    return out
+
+
+def staged_entry(kind, item, phase, parents):
+    """The staged values list_objects shows for one object at one phase: the staging catalogue's values for kinds
+    it covers (only those the object's Behaviour/Distribution uses), else the common ones; flow boundaries that use
+    values also get their segment's start and end points."""
+
+    from . import staging  # late import: staging imports this module
+    out = {}
+    props = staging.props_for_kind(kind)
+    catalogued = staging.props_of(item, props) if props is not None else []
+    for prop in STAGED_HINT:
+        if prop not in catalogued and (props is None or prop not in [p.rstrip("?") for p in props]) and \
+                v.member(item, prop)[0]:
+            try:
+                out[prop] = v.staged_value(item, prop, phase)
+            except HelperError:
+                pass
+    mode = {}
+    for prop in catalogued:
+        governing = staging.governs(kind, prop)
+        if not governing and not staging.used(kind, prop, mode):
+            continue
+        try:
+            value = staging.cell(item, prop, phase)[0]
+        except HelperError:
+            continue
+        out[prop] = value
+        if governing:
+            mode[prop] = value if value is not None else staging.effective(item, prop, phase, parents)[0]
+    if kind == "flow_bc" and staging.uses_values(mode):
+        for end in ("start", "end"):
+            point = {}
+            for axis in ("x", "y"):
+                try:
+                    point[axis] = staging.cell(item, "%s_%s" % (axis, end), phase)[0]
+                except HelperError:
+                    point = None
+                    break
+            if point:
+                out[end] = point
     return out
 
 

@@ -184,7 +184,7 @@ factor_links {"design_approach": "DesignApproach_2",
 
 ## Key PLAXIS facts
 
-- **Write enums as text**: `PorePresCalcType` `"Phreatic"`, `"Use pressures from previous phase"`, `"Steady state groundwater flow"`; `DeformCalcType` e.g. `"Plastic"`, `"Safety"`, `"Consolidation"`; water conditions `"Dry"`, `"Head"`, `"Global level"`; flow boundaries `"Head"`, `"Closed"`, `"Seepage"`. Reads may return codes; do not rely on remembered code numbers, compare with a phase whose setting you know.
+- **Write enums as text**: `PorePresCalcType` `"Phreatic"`, `"Use pressures from previous phase"`, `"Steady state groundwater flow"`; `DeformCalcType` e.g. `"Plastic"`, `"Safety"`, `"Consolidation"`; water conditions `"Dry"`, `"Head"`, `"Global level"`; flow boundaries `"Head"`, `"Closed"`, `"Seepage"`, and their `Distribution` `"Uniform"` or `"Start/end values"` (a head that changes along a segment always uses start/end values: see `references/staged-construction-and-water.md`). Reads may return codes; do not rely on remembered code numbers, compare with a phase whose setting you know.
 - **Setting a water condition's `Conditions` can change its `Active`** in that phase (PLAXIS does this itself). Read `Active` back after setting water conditions.
 - **A phase on "Use pressures from previous phase" ignores its own water conditions and flow boundaries**; differences there are not errors.
 - **`Deform.UseDefaultIterationParams` must be false** before `Deform.MaxSteps`, `Deform.ToleratedError`, `Deform.MaxIterations`, `Deform.ArcLengthControl` and similar can be set. Put both changes in one `set_values` list.

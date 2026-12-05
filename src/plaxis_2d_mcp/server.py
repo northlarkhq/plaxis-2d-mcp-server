@@ -172,7 +172,9 @@ def build_server(hub: Hub) -> FastMCP:
         """Objects of one kind with their bounding box: point, line, polygon, borehole, soil_layer, soil, plate,
         geogrid, anchor, embedded_beam, interface, line_load, point_load, flow_bc, line_displacement,
         water_level, water_conditions. With `phase`, also their staged values there (Active, Material,
-        Conditions...). x_range/y_range [min, max] keep objects inside (or crossing) a window. Paged."""
+        Conditions...; flow_bc: Behaviour, Distribution and the values those use, e.g. h_start/h_end with the
+        segment's start and end points). x_range/y_range [min, max] keep objects inside (or crossing) a window.
+        Paged."""
         return await _run(hub.call, target, "list_objects",
                           _args(kind=kind, phase=phase, x_range=x_range, y_range=y_range, mode=mode, offset=offset,
                                 limit=limit, compact=compact))
@@ -180,12 +182,14 @@ def build_server(hub: Hub) -> FastMCP:
     @mcp.tool(annotations=READ)
     async def inspect(path: str = "", target: Target = "input", limit: int = 80) -> dict:
         """Any object by its path (e.g. "Phase_3", "Phase_3.Deform", "Plates[0].Material", "SoilMat_1"): its
-        type and readable property values. Empty path = the model itself."""
+        type and readable property values, and which properties are staged (per phase: read those with
+        read_values and phases). Empty path = the model itself."""
         return await _run(hub.call, target, "inspect", {"path": path, "limit": limit})
 
     @mcp.tool(annotations=READ)
     async def list_members(path: str = "", target: Target = "input") -> dict:
-        """The property and command names of any object (what `inspect` and `read_values` can read)."""
+        """The property and command names of any object (what `inspect` and `read_values` can read), and which
+        properties are staged. Some PLAXIS properties are lower case (h_start, qx_end, x_start...)."""
         return await _run(hub.call, target, "list_members", {"path": path})
 
     @mcp.tool(annotations=READ)
@@ -204,7 +208,9 @@ def build_server(hub: Hub) -> FastMCP:
         "value": {"ref": "PlateMat_2"}, "phase": "Phase_3"}; property may be dotted ("Deform.MaxSteps");
         objects are given as {"ref": name}. With a phase (per change or for all), the staged value in that
         phase is set; without, the plain property. Covers phase settings, material assignment, loads,
-        water conditions, material parameters. Failures are reported per change, the rest still applies."""
+        water conditions, flow boundaries (Behaviour, Distribution, Href, h_start/h_end...), material
+        parameters. A note says when a value is not used by the object's Behaviour/Distribution there.
+        Failures are reported per change, the rest still applies."""
         return await _run(hub.call, "input", "set_values", _args(changes=changes, phase=phase))
 
     @mcp.tool(annotations=WRITE)
@@ -258,8 +264,9 @@ def build_server(hub: Hub) -> FastMCP:
                            wait_seconds: float = 30) -> dict:
         """Make phases match another phase's staging: Active, materials, water conditions, flow boundaries,
         loads, anchors' prestress... (kinds: soil, water_conditions, flow_bc, interface, line_load,
-        point_load, line_displacement, plate, anchor, embedded_beam, geogrid; default all). objects limits
-        it to some objects. dry_run lists what would change. Every write is read back. Runs as a job."""
+        point_load, line_displacement, plate, anchor, embedded_beam, geogrid; default all). Flow boundaries
+        and line loads include their Distribution and start/end values. objects limits it to some objects.
+        dry_run lists what would change. Every write is read back. Runs as a job."""
         return _job_outcome(await _run(hub.run_job, "input", "copy_staging",
                                        _args(from_phase=from_phase, to_phases=to_phases, kinds=kinds,
                                              objects=objects, dry_run=dry_run, fill_inherited=fill_inherited),

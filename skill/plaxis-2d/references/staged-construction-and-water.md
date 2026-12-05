@@ -70,11 +70,22 @@ Name phases by what they do and the level (e.g. "Excavate to -8.5", "Install S2"
 
 ### Flow boundary conditions (steady-state phases)
 
-- List them per phase: `list_objects(kind="flow_bc", phase=...)`; always pass `phase`, or you see defaults rather than any construction phase.
-- Staged properties: `Active`, `Behaviour` (`"Head"`, `"Closed"`, `"Seepage"`, ...), `Href` (head level).
+- List them per phase: `list_objects(kind="flow_bc", phase=...)`; always pass `phase`, or you see defaults rather than any construction phase. It shows each boundary's `Behaviour`, `Distribution`, the values those use, and for boundaries that use values the segment's `start` and `end` points.
+- Staged properties: `Active`, `Behaviour` (`"Head"`, `"Closed"`, `"Seepage"`, ...), `Distribution`, and the values the distribution uses:
+  - `"Uniform"`: one head `Href` along the whole segment;
+  - `"Start/end values"`: `h_start` at the segment's start point and `h_end` at its end point, varying linearly in between;
+  - `"Increment"` (`Href`, `Hinc`, `RefPos`): rarely needed; agree it with the user and check PLAXIS's manual first. `RefPos` is only used by this distribution, so ignore its value otherwise.
+  - The start/end values and the segment's end coordinates are lower-case properties (`h_start`, `h_end`, `q_start`, `q_end`, `x_start`, `y_start`, `x_end`, `y_end`), staged like the others.
+- **A head that changes along a segment always uses "Start/end values"**: sloping ground surface, a water table changing from one side to the other, any increase along the line. Never pick one constant `Href` for such a segment.
+  - Typical case: the ground surface between two walls before excavation, e.g. 9.5 at the left wall to 9.3 at the right wall, so the head joins the heads on each side without a jump.
+  - Find which end is "start" first: `list_objects(kind="flow_bc", phase=...)` gives `start` and `end` as {x, y}. `h_start` belongs to `start`.
+  - If the direction or either head is not clear, ask the user. Do not fall back to a constant head.
+  - Set them in one `set_values` call, in this order: `Behaviour` `"Head"`, `Distribution` `"Start/end values"`, `h_start`, `h_end` (each with the phase). PLAXIS reads the distribution back as `"start/endvalues"`.
+- `set_values` adds a note when a value is not used by the boundary's current Behaviour/Distribution (e.g. `h_start` on a uniform boundary): set the Distribution as well.
 - Common set-up: model base closed (or head, if a permeable layer below sets it); far vertical boundaries and ground surface outside the excavation at the groundwater head; the current excavation surface inside the walls at the excavation (dewatered) level; seepage on exposed faces where relevant. Activate the excavation-surface boundary only in its own excavation phase.
 - New boundary objects (e.g. after adding a split line) read null in older phases; deactivate them there explicitly if their default would be active.
-- Read back `Active`, `Behaviour` and `Href` for every phase you changed.
+- Read back `Active`, `Behaviour`, `Distribution` and the values it uses (`Href`, or `h_start` and `h_end`) for every phase you changed: `read_values(paths=[...], properties=["Active", "Behaviour", "Distribution", "Href", "h_start", "h_end"], phases=[...])`.
+- `compare_phases`, `check_model(check="phase_chain")` and `copy_staging` include `Distribution` and the start/end values. A value the boundary does not use in a phase shows as `"(not used)"` and is not copied.
 
 ### Walls and flow
 

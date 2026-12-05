@@ -14,6 +14,8 @@ class Prop(object):
     def __init__(self, value, staged=None):
         self.value = value
         self._staged = staged  # dict phase name -> value, or None for a plain property
+        if staged is not None:
+            self.__class__ = PlxProxyIPStaged  # plxscripting's class name for a staged property
 
     def __getitem__(self, phase):
         if self._staged is None:
@@ -24,6 +26,10 @@ class Prop(object):
         if self._staged is None:
             raise PlxScriptingError("Unsuccessful command:\nProperty is not staged")
         self._staged[phase.Name.value] = value
+
+
+class PlxProxyIPStaged(Prop):
+    pass
 
 
 class Enum(object):
@@ -88,6 +94,10 @@ class Obj(object):
                 return "OK"
             if name in READ_ONLY:
                 raise PlxScriptingError("Unsuccessful command:\n%s is read-only" % name)
+            if isinstance(value, int) and not isinstance(value, bool):  # an enumeration written by its number
+                known = [e for e in list(prop._staged.values()) + [prop.value]
+                         if isinstance(e, Enum) and e.value == value]
+                value = known[0] if known else value
             prop[phase] = value
             return "OK"
         if len(args) % 2:
@@ -139,6 +149,37 @@ def new_phase(model, previous, name=None):
     phase._props["InputSettings"] = Obj(name + "_Settings", "Settings", DesignApproachID="")
     model[name] = phase
     return phase
+
+
+def add_flow_boundaries(model):
+    """Two flow boundaries as PLAXIS 2025 shows them: GWFlowBaseBC_1, the ground between two walls,
+    seepage in the initial phase and a head of 9.5 -> 9.3 with "Start/end values" in Phase_1 (Phase_2 inherits);
+    GWFlowBaseBC_2, the model base, closed throughout. Values are staged per phase, start/end values lower-case."""
+
+    names = [p.Name.value for p in model["Phases"]]
+
+    def staged(*values):
+        return Prop(values[0], dict(zip(names, values)))
+
+    def bc(name, behaviour, distribution, x, y, **values):
+        props = {"Active": staged(False, True, None), "Behaviour": staged(*behaviour),
+                 "Distribution": staged(*distribution), "x_start": staged(x[0], x[0], x[0]),
+                 "x_end": staged(x[1], x[1], x[1]), "y_start": staged(y[0], y[0], y[0]),
+                 "y_end": staged(y[1], y[1], y[1])}
+        for key in ("Href", "Hinc", "RefPos", "h_start", "h_end", "Discharge", "Qref", "Qinc", "q_start", "q_end"):
+            props[key] = staged(*values.get(key, (0.0, None, None)))
+        obj = Obj(name, "StagedFeature", Parent=Prop(None), **props)
+        model[name] = obj
+        return obj
+
+    seepage, head, closed = Enum("seepage", 0), Enum("head", 2), Enum("closed", 1)
+    uniform, start_end = Enum("uniform", 0), Enum("start/endvalues", 4)
+    model["GroundwaterFlowBCs"] = [
+        bc("GWFlowBaseBC_1", (seepage, head, None), (uniform, start_end, None), (-18.5, 18.5), (9.5, 9.3),
+           Href=(0.0, 9.3, None), RefPos=(9.5, 9.5, None), h_start=(0.0, 9.5, None), h_end=(0.0, 9.3, None)),
+        bc("GWFlowBaseBC_2", (closed, None, None), (uniform, None, None), (-60.0, 60.0), (-40.0, -40.0)),
+    ]
+    return model
 
 
 def build_model(program):

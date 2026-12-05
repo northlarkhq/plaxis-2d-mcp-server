@@ -1,5 +1,6 @@
 """Turning PLAXIS objects and values into plain JSON, and dotted paths back into objects."""
 
+import inspect as _inspect
 import math
 import re
 
@@ -159,31 +160,83 @@ _SKIP_MEMBERS = frozenset(("attr_cache", "commands", "dump", "echo", "get_cmd_li
                            "info", "multiply", "observers", "plx_type", "rename", "set", "setproperties",
                            "getmetadata", "setmetadata", "ITER_CACHE_COUNT", "Metadata", "UserFeatures",
                            "Comments"))
+STAGED_NOTE = ("Staged properties have a value per phase: read them with read_values(paths=[object], "
+               "properties=[...], phases=[...]). The value shown without a phase is not any phase's value.")
+
+
+def is_command(raw):
+    """A PLAXIS command (plxscripting's method proxy, or a plain Python callable), not a property."""
+
+    return type(raw).__name__ == "PlxProxyObjectMethod" or _inspect.isroutine(raw)
+
+
+def is_staged(raw):
+    """A phase-dependent property proxy (read it as prop[phase])."""
+
+    return type(raw).__name__ == "PlxProxyIPStaged"
+
+
+def split_members(obj):
+    """(properties, commands, staged) of an object. PLAXIS has lower-case properties too (h_start, qx_start,
+    x_end ...), so the kind is told by what the member is, not by its first letter. A member that cannot be
+    read counts as a command, as before."""
+
+    properties, commands, staged = [], [], []
+    for name in members(obj):
+        try:
+            raw = getattr(obj, name)
+        except Exception:
+            (properties if name[:1].isupper() else commands).append(name)
+            continue
+        if is_command(raw):
+            commands.append(name)
+            continue
+        properties.append(name)
+        if is_staged(raw):
+            staged.append(name)
+    return properties, commands, staged
 
 
 def describe(obj, limit=80):
-    """A short description of an object: its name, type and readable property values."""
+    """A short description of an object: its name, type and readable property values (lower-case properties
+    such as h_start included); staged properties are also listed by name, since their value needs a phase."""
 
     out = {"ref": name_of(obj), "type": plain(get(obj, "TypeName"))}
-    properties, skipped = {}, []
+    properties, skipped, staged = {}, [], []
     for name in members(obj):
-        if name in _SKIP_MEMBERS or not name[:1].isupper():
-            continue
-        if len(properties) >= limit:
-            skipped.append(name)
+        if name in _SKIP_MEMBERS:
             continue
         try:
             raw = getattr(obj, name)
         except Exception:
             continue
+        if is_command(raw):
+            continue
+        if len(properties) >= limit:
+            skipped.append(name)
+            continue
+        if is_staged(raw):
+            staged.append(name)
         shown = plain(raw)
         if isinstance(shown, list) and len(shown) > 20:
             shown = {"count": len(shown), "first": shown[:5]}
         properties[name] = shown
     out["properties"] = properties
+    if staged:
+        out["staged"] = staged
+        out["staged_note"] = STAGED_NOTE
     if skipped:
         out["not_shown"] = skipped
     return out
+
+
+def describe_value(raw):
+    """What inspect shows for a path that ends at a property rather than an object (e.g. "GWFlowBaseBC_3.h_start"):
+    its value, or for a staged property how to read it per phase."""
+
+    if is_staged(raw):
+        return {"staged": True, "note": STAGED_NOTE}
+    return {"value": plain(raw)}
 
 
 def staged_value(obj, prop_name, phase):

@@ -104,6 +104,10 @@ def set_values(s, args):
                 row["warning"] = "PLAXIS accepted the change but reads back %r." % (shown,)
             if name == "Conditions" and phase_name is not None:
                 row["note"] = "Setting Conditions can change the water conditions' Active value; check it."
+            if phase_name is not None and len(parts) == 1:
+                unused = _unused_note(owner, name, phase)
+                if unused:
+                    row["note"] = unused
         except HelperError as exc:
             row["error"] = exc.message
             if "read-only" in exc.message and change.get("property", "").startswith("Deform.") and \
@@ -114,6 +118,24 @@ def set_values(s, args):
             failed += 1
         results.append(row)
     return {"changed": len(results) - failed, "failed": failed, "results": results}
+
+
+def _unused_note(owner, name, phase):
+    """A note when a staged value just written is not used by the object's Behaviour/Distribution in that phase
+    (e.g. h_start while Distribution is uniform), so the change has no effect until that is set too."""
+
+    kind = staging.kind_of(owner)
+    if kind is None or staging.governs(kind, name):
+        return None
+    try:
+        mode = staging.mode_at(kind, owner, phase)
+    except HelperError:
+        return None
+    if staging.used(kind, name, mode):
+        return None
+    shown = ", ".join("%s %r" % (k, mode[k]) for k in sorted(mode))
+    return ("%s is not used while %s at %s; set Behaviour/Distribution too (e.g. Distribution \"Start/end values\" "
+            "for h_start/h_end)." % (name, shown, v.name_of(phase)))
 
 
 def _set_plain(owner, name, value):
@@ -420,21 +442,27 @@ def copy_staging(s, args):
         targets = [find_phase(g, n) for n in target_names]
         parents = {}
         report = {"from_phase": v.name_of(source), "to_phases": [v.name_of(t) for t in targets], "dry_run": dry_run,
-                  "compared": 0, "changes": [], "failures": [], "left_inherited": 0, "missing": []}
+                  "compared": 0, "changes": [], "failures": [], "left_inherited": 0, "missing": [], "not_used": 0}
         if not dry_run:
             go_to(g, "staged_construction")
         for kind, collections, props in chosen:
             for item in staging.objects(g, kind, collections):
                 if not _wanted_object(item, names):
                     continue
-                for prop in props:
+                mode = {}  # the source phase's Behaviour/Distribution: values it does not use are not copied
+                for prop in staging.props_of(item, props):
                     job.check_cancel()
                     job.current = {"kind": kind, "object": v.name_of(item), "written": len(report["changes"])}
+                    if not staging.used(kind, prop, mode):
+                        report["not_used"] += 1
+                        continue
                     try:
                         value, raw, _ = staging.effective(item, prop, source, parents)
                     except HelperError:
                         report["missing"].append("%s.%s" % (v.name_of(item), prop))
                         continue
+                    if staging.governs(kind, prop):
+                        mode[prop] = value
                     if value is None:
                         continue
                     for target in targets:
@@ -467,7 +495,8 @@ def copy_staging(s, args):
             report["changes"] = report["changes"][:200]
             report["changes_truncated"] = True
         report["note"] = ("Unset (null) target values that already inherit the right value are left alone "
-                          "(left_inherited); fill_inherited=true writes them too.")
+                          "(left_inherited); fill_inherited=true writes them too. Values the source phase's "
+                          "Behaviour/Distribution does not use are not copied (not_used).")
         return report
 
     return s.start_job("copy_staging", {"from_phase": source_name, "to_phases": target_names,
@@ -532,14 +561,22 @@ def compare_phases(s, args):
             for item in staging.objects(g, kind, collections):
                 if not _wanted_object(item, names):
                     continue
-                for prop in props:
+                mode_a, mode_b = {}, {}
+                for prop in staging.props_of(item, props):
                     job.check_cancel()
                     job.current = {"kind": kind, "object": v.name_of(item)}
+                    in_a, in_b = staging.used(kind, prop, mode_a), staging.used(kind, prop, mode_b)
+                    if not in_a and not in_b:
+                        continue
                     try:
-                        va, _, from_a = staging.effective(item, prop, a, parents)
-                        vb, _, from_b = staging.effective(item, prop, b, parents)
+                        va, _, from_a = staging.effective(item, prop, a, parents) if in_a else \
+                            (staging.NOT_USED, None, None)
+                        vb, _, from_b = staging.effective(item, prop, b, parents) if in_b else \
+                            (staging.NOT_USED, None, None)
                     except HelperError:
                         continue
+                    if staging.governs(kind, prop):
+                        mode_a[prop], mode_b[prop] = va, vb
                     compared += 1
                     if staging.same(va, vb):
                         continue

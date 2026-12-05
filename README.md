@@ -57,6 +57,13 @@ Some things it takes care of:
 
 ## Install in Claude Desktop
 
+**Step-by-step guides with screenshots** (PLAXIS scripting servers, install, test), pick one:
+
+- [Install directly](docs/install/install-direct.md): download the files and add them in Claude Desktop
+- [Install with Tresca](docs/install/install-tresca.md): Tresca downloads, checks and adds them for you
+
+In short:
+
 1. Download `plaxis-2d-<version>.mcpb` from the releases (or build it, below).
 2. Open it with Claude Desktop (double-click it, or install it from Claude Desktop's Extensions settings).
 3. Fill in the dialog:

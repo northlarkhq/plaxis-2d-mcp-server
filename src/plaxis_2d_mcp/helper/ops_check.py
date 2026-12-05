@@ -33,11 +33,17 @@ def _phase_chain(s, args):
         by_name = dict((v.name_of(p), p) for p in phases)
         parent_of = dict((v.name_of(p), v.name_of(v.get(p, "PreviousPhase"))) for p in phases)
         cells = []  # (kind, item, prop)
+        governed_by = {}  # cell index -> {governing property: its cell index} (same object)
         for kind, collections, props in chosen:
             for item in staging.objects(g, kind, collections):
-                for prop in props:
+                governing = {}
+                for prop in staging.props_of(item, props):
+                    if staging.governs(kind, prop):
+                        governing[prop] = len(cells)
+                    elif governing:
+                        governed_by[len(cells)] = dict(governing)
                     cells.append((kind, item, prop))
-        cache, unreadable = {}, {}
+        cache, unreadable, applied = {}, {}, {}
 
         def own(name, index):
             key = (name, index)
@@ -52,14 +58,25 @@ def _phase_chain(s, args):
             return cache[key]
 
         def value(name, index):
-            """The value that applies: own, else inherited through PreviousPhase (not the phase list order)."""
-            seen = 0
-            while name and seen < 500:
-                found = own(name, index)
+            """The value that applies: own, else inherited through PreviousPhase (not the phase list order);
+            NOT_USED (and not read) when the object's Behaviour/Distribution there does not use it."""
+            key = (name, index)
+            if key in applied:
+                return applied[key]
+            governing = governed_by.get(index)
+            if governing:
+                mode = dict((prop, value(name, i)) for prop, i in governing.items())
+                if not staging.used(cells[index][0], cells[index][2], mode):
+                    applied[key] = staging.NOT_USED
+                    return staging.NOT_USED
+            found, walk, seen = None, name, 0
+            while walk and seen < 500:
+                found = own(walk, index)
                 if found is not None:
-                    return found
-                name, seen = parent_of.get(name), seen + 1
-            return None
+                    break
+                walk, seen = parent_of.get(walk), seen + 1
+            applied[key] = found
+            return found
 
         # the audited phases and their parents are read in full; older phases only where a value is inherited
         full = []
@@ -71,7 +88,8 @@ def _phase_chain(s, args):
         for position, name in enumerate(full):
             job.current = {"reading": name, "phase": "%d of %d" % (position + 1, len(full)), "values": len(cells)}
             effective[name] = [value(name, i) for i in range(len(cells))]
-        own_unset = dict((name, sum(1 for i in range(len(cells)) if cache.get((name, i)) is None)) for name in full)
+        own_unset = dict((name, sum(1 for i in range(len(cells)) if (name, i) in cache and cache[(name, i)] is None))
+                         for name in full)
 
         def uses_previous_pressures(name):
             return v.get(by_name[name], "PorePresCalcType") == staging.PORE_PRESSURES_FROM_PREVIOUS
@@ -153,10 +171,12 @@ def _phase_chain(s, args):
                 flagged.append(name)
             report.append(row)
         return {"check": "phase_chain", "phases_checked": len(audited), "values_per_phase": len(cells),
-                "phases_read_in_full": len(full), "older_values_read": len(cache) - len(full) * len(cells),
+                "phases_read_in_full": len(full),
+                "older_values_read": sum(1 for (phase_name, _) in cache if phase_name not in full),
                 "phases": report, "flagged": flagged,
                 "note": "Values compared are those that apply in each phase (own, or inherited through "
-                        "PreviousPhase)."}
+                        "PreviousPhase). \"(not used)\": a value the object's Behaviour or Distribution does not "
+                        "use in that phase (e.g. Href under start/end values); it is not read."}
 
     return s.start_job("check_phase_chain", {"phases": names}, runner, exclusive=True)
 
