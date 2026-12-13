@@ -36,7 +36,7 @@ Name phases by what they do and the level (e.g. "Excavate to -8.5", "Install S2"
 
 ## Activation
 
-- `set_active(objects, phases, active)` switches objects on or off in the listed phases and reads `Active` back per phase. On a geometric line or polygon it switches every feature on it (plate, interfaces, loads on that line).
+- `set_active(objects, phases, active)` switches objects on or off in the listed phases and reads `Active` back per phase. On a geometric line or polygon it switches every feature on it (plate, interfaces, loads on that line), and also any groundwater flow boundary on the line (a seepage boundary by default) and the interfaces' `ActiveInFlow`/`Permeable`. For a wall inside the model, switch those flow boundaries off again (or activate the plate and interfaces instead), and decide whether the interfaces should block flow.
 - Soil clusters: find them by geometry, e.g. `list_objects(kind="soil", x_range=[x_left_wall, x_right_wall], y_range=[new_level, previous_level], mode="inside", phase=..., compact=true)`. Cluster names change after remeshing.
 - A soil cluster `Soil_i_j` and its water conditions `WaterConditions_i_j` share the suffix: handle them together.
 - An object that is never active in any phase is worth reporting to the user (do not delete it unasked).
@@ -59,6 +59,7 @@ Name phases by what they do and the level (e.g. "Excavate to -8.5", "Install S2"
 
 ### Water conditions of clusters
 
+- Initial water table: the simplest is the borehole's head (`set_values(changes=[{"path": "Borehole_1", "property": "Head", "value": -2}])` in soil mode); PLAXIS makes it `BoreholeWaterLevel_1`, the initial phase's global water level. Several boreholes with different heads give an interpolated level. For a level of any shape, create a user water level (`create(kind="water_level", ...)`) and make it the phase's global water level (`run_command(command="setglobalwaterlevel", arguments=[{"ref": "UserWaterLevel_1"}, {"ref": "InitialPhase"}])`; compared as kind `global_water`). Read it back with `list_objects(kind="water_level")`.
 - Each cluster has `WaterConditions_i_j` with `Conditions` such as `"Global level"`, `"Dry"`, `"Head"` (with a reference level), and others.
 - Excavated (inactive) clusters are normally `"Dry"` in the phase they are excavated and later (cumulative). An inactive cluster's water condition stays Dry; do not try to give it a head.
 - **Setting `Conditions` can change `Active` in that phase** (PLAXIS behaviour: e.g. Global level on an inactive cluster can switch it on; Dry can switch it off). After setting water conditions, read `Active` back and correct it if needed.
@@ -66,10 +67,12 @@ Name phases by what they do and the level (e.g. "Excavate to -8.5", "Install S2"
 ### Global water level
 
 - The phase's global water level is staged on the `Water` object: read it with `read_values(paths=["Water"], properties=["GlobalWaterLevel"], phases=[...])`.
-- Set it with `set_values` on that property in a phase, or with `run_command(command="setglobalwaterlevel", arguments=[{"ref": "<WaterLevel>"}, {"ref": "<Phase>"}])`. Water levels are listed with `list_objects(kind="water_level")`.
+- Set it with `set_values` on that property in a phase, or with `run_command(command="setglobalwaterlevel", arguments=[{"ref": "<WaterLevel>"}, {"ref": "<Phase>"}])`. Water levels are listed with `list_objects(kind="water_level")`. Water level names take letters, digits and underscores only (`WL_111_5`).
+- Steady-state flow can also be driven by water levels instead of explicit head boundaries: a user water level per excavation stage (e.g. at the excavation level inside the wall, rising to the original level at the far boundary), set as the phase's global water level, with the model boundaries `Open` where the head comes from the water level and `Closed` where no flow crosses (the symmetry axis of a half model: `GroundwaterFlow` `BoundaryXMin` `"Closed"`; usually the base). No flow boundary is needed on the excavation surface in this approach: the water level sets the head in the soil below it. State which approach you use and why, and check the outcome after calculating: read the groundwater head or pore pressures in Output (`list_result_types(group="Soil", contains="head")`, then `get_results(..., along=[[x1, y], [x2, y]])`) at the excavation base and outside the wall.
 
 ### Flow boundary conditions (steady-state phases)
 
+- PLAXIS creates a flow boundary object (`GWFlowBaseBC_n`) on every geometry line segment, inside the model too; they act only where made active. Activating a geometric line activates the one on it (as seepage): switch those off inside the model unless wanted. The model's outer boundaries are set separately on `GroundwaterFlow` (`BoundaryXMin`, `BoundaryXMax`, `BoundaryYMin`, `BoundaryYMax`: `"Open"`/`"Closed"` per phase, kind `flow_model_bc` in the checks); an active flow boundary on an outer line takes precedence there.
 - List them per phase: `list_objects(kind="flow_bc", phase=...)`; always pass `phase`, or you see defaults rather than any construction phase. It shows each boundary's `Behaviour`, `Distribution`, the values those use, and for boundaries that use values the segment's `start` and `end` points.
 - Staged properties: `Active`, `Behaviour` (`"Head"`, `"Closed"`, `"Seepage"`, ...), `Distribution`, and the values the distribution uses:
   - `"Uniform"`: one head `Href` along the whole segment;

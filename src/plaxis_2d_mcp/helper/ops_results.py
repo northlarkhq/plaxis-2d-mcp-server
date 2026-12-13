@@ -18,6 +18,7 @@ import os
 import re
 import time
 
+import difflib
 from .errors import HelperError, from_plaxis
 from .session import READ, WRITE
 from . import values as v
@@ -59,6 +60,9 @@ def require_output(s):
 
 # -- addressing -------------------------------------------------------------------------------------
 
+_ALIASES = {"N": ("Nx2D",), "N2D": ("Nx2D",), "Nx": ("Nx2D",), "Q": ("Q2D",), "M": ("M2D",)}
+
+
 def result_type(g, text):
     """"Plate.M2D" (or "Plate.M": the 2D name is tried too) -> PLAXIS result type object."""
 
@@ -72,14 +76,36 @@ def result_type(g, text):
         group = getattr(g.ResultTypes, group_name)
     except Exception:
         raise HelperError("NOT_FOUND", "No result group %r; list_result_types shows the groups." % group_name)
-    for candidate in (name, name + "2D"):
+    for candidate in (name, name + "2D") + _ALIASES.get(name, ()):
         try:
             return getattr(group, candidate)
         except Exception:
             continue
-    close = [m for m in v.members(group) if name.lower() in m.lower()][:10]
+    members = v.members(group)
+    close = [m for m in members if name.lower() in m.lower() and "Envelope" not in m]
+    close += [m for m in difflib.get_close_matches(name, members, n=6, cutoff=0.5) if m not in close]
+    close = close[:10]
     raise HelperError("NOT_FOUND", "%s has no result %r%s." % (group_name, name,
                                                                  ("; similar: " + ", ".join(close)) if close else ""))
+
+
+def canonical_type(g, text):
+    """The "Group.Name" PLAXIS knows for a result type given by an accepted alias ("Plate.N2D" -> "Plate.Nx2D")."""
+
+    if not isinstance(text, str) or "." not in text:
+        return text
+    bare = text[len("ResultTypes."):] if text.startswith("ResultTypes.") else text
+    group_name, _, name = bare.partition(".")
+    group = getattr(g.ResultTypes, group_name, None)
+    if group is None:
+        return text
+    for candidate in (name, name + "2D") + _ALIASES.get(name, ()):
+        try:
+            getattr(group, candidate)
+        except Exception:
+            continue
+        return "%s.%s" % (group_name, candidate)
+    return text
 
 
 def group_of_type(text):
@@ -106,7 +132,14 @@ def has_results(target):
 def target_of(g, phase_name, step=None):
     """The phase (its final results) or one of its steps: step "last", a number (Step_377) or a step name."""
 
-    phase = find_phase(g, phase_name)
+    try:
+        phase = find_phase(g, phase_name)
+    except HelperError as exc:
+        if exc.code == "NOT_FOUND":
+            raise HelperError("OUTPUT_STALE", "Output has no phase %r: it shows the project as it was when it was "
+                                              "opened. If Input has this phase, save the project in Input and open "
+                                              "the results again (open_results)." % (phase_name,))
+        raise
     if not has_results(phase):
         raise HelperError("NO_RESULTS", "%s has no results in Output (no calculated step): it was not "
                                         "calculated, or failed before its first step." % v.name_of(phase))
@@ -239,6 +272,7 @@ def get_results(s, args):
         types = [types]
     if not types:
         raise HelperError("INVALID_ARGUMENT", "result_types is required, e.g. [\"Plate.M2D\", \"Plate.Q2D\"].")
+    types = [canonical_type(g, t) for t in types]  # "Plate.N2D" -> "Plate.Nx2D", so columns carry PLAXIS's names
     rtypes = [result_type(g, t) for t in types]
     phases = args.get("phases") or ([args["phase"]] if args.get("phase") is not None else [])
     if not phases:
@@ -252,7 +286,7 @@ def get_results(s, args):
     if any(group_of_type(t) != group for t in types):
         raise HelperError("INVALID_ARGUMENT", "All result_types must be of one group (here %s)." % group)
     objects = objects_matching(g, args["objects"]) if args.get("objects") else [(None, None)]
-    if len(phases) > 1:
+    if len(phases) > 1 or args.get("phases"):  # a list, even of one phase, asks for the per-phase summary
         return _per_phase(g, objects, types, rtypes, phases, location, group, args.get("step"))
     target = target_of(g, phases[0], args.get("step"))
     columns = (["object"] if objects[0][0] else []) + ["X", "Y"] + [t.partition(".")[2] for t in types]
@@ -294,6 +328,19 @@ def get_results(s, args):
     return out
 
 
+def _coordinates(g, group, obj, target, location, count):
+    """(xs, ys) of the result points of one object, or (None, None) when PLAXIS does not give them alike."""
+
+    try:
+        axis = getattr(g.ResultTypes, group)
+        xs, ys = fetch(g, obj, target, axis.X, location), fetch(g, obj, target, axis.Y, location)
+    except Exception:
+        return None, None
+    if len(xs) != count or len(ys) != count:
+        return None, None
+    return xs, ys
+
+
 def _per_phase(g, objects, types, rtypes, phases, location, group, step):
     """Min/max of each result type in each phase, and the envelope over the phases."""
 
@@ -316,29 +363,50 @@ def _per_phase(g, objects, types, rtypes, phases, location, group, step):
         approach = approach_of(target)
         if approach:
             row["design_approach"] = approach
+        coords = {}  # object -> (xs, ys), read once per phase for the places of the extremes
+        left_out = set()
         for text, rtype in zip(types, rtypes):
             name = text.partition(".")[2]
-            values = []
+            values = []  # (value, x, y)
             for obj_name, obj in objects:
                 try:
-                    values.extend(x for x in fetch(g, obj, target, rtype, location) if isinstance(x, float))
+                    found = fetch(g, obj, target, rtype, location)
                 except HelperError as exc:
                     if exc.code != "NO_RESULTS":
                         raise
+                    if obj_name:
+                        left_out.add(obj_name)
+                    continue
+                if obj_name not in coords:
+                    coords[obj_name] = _coordinates(g, group, obj, target, location, len(found))
+                xs, ys = coords[obj_name]
+                values.extend((x, xs[i] if xs else None, ys[i] if ys else None)
+                              for i, x in enumerate(found) if isinstance(x, float))
             if not values:
                 row[name] = None
+                row.setdefault("note", "No results in this phase for %s: inactive (or not in the model) there."
+                               % ", ".join(n for n, _ in objects if n) if objects[0][0] else
+                               "No results of this kind in this phase.")
                 continue
-            low, high = min(values), max(values)
+            low_cell, high_cell = min(values, key=lambda c: c[0]), max(values, key=lambda c: c[0])
+            low, high = low_cell[0], high_cell[0]
             row[name] = {"min": low, "max": high}
+            if low_cell[1] is not None:
+                row[name].update(min_at=[low_cell[1], low_cell[2]], max_at=[high_cell[1], high_cell[2]])
             env = envelope.setdefault(name, {"min": low, "max": high, "min_phase": row["phase"],
                                              "max_phase": row["phase"]})
             if low < env["min"]:
                 env["min"], env["min_phase"] = low, row["phase"]
             if high > env["max"]:
                 env["max"], env["max_phase"] = high, row["phase"]
+        if left_out and "note" not in row:
+            row["note"] = "Without results in this phase (inactive), so not in these values: %s." % ", ".join(
+                sorted(left_out))
         rows.append(row)
     out = {"objects": [n for n, _ in objects if n] or "(all %s)" % group, "location": location, "phases": rows,
-           "envelope": envelope, "complete": True}
+           "envelope": envelope, "complete": True,
+           "complete_note": "complete: every requested phase was read within the time limit (a phase without "
+                            "results shows null with a note)."}
     if no_results:
         out["no_results"] = no_results
     return out
@@ -356,34 +424,125 @@ def _point_results(g, types, rtypes, phases, args):
     columns = ["X", "Y"] + [t.partition(".")[2] for t in types]
     tables, missing = [], 0
     started = time.time()
+    relative = args.get("relative_to")
+    bases = {}
+
+    def base_for(target):
+        """Values of the phase to subtract (relative_to, or "previous": each phase's own PreviousPhase)."""
+        if not relative:
+            return None, None
+        if relative == "previous":
+            parent = v.get(target, "PreviousPhase")
+            if parent is None or not v.name_of(parent):
+                raise HelperError("NOT_FOUND", "%s has no previous phase to subtract." % v.name_of(target))
+            base_target = target_of(g, v.name_of(parent))
+        else:
+            base_target = target_of(g, relative)
+        key = v.name_of(base_target)
+        if key not in bases:
+            bases[key] = [[_single(g, base_target, rtype, x, y) for rtype in rtypes] for x, y in points]
+        return key, bases[key]
+
     for phase_name in phases:
         target = target_of(g, phase_name, args.get("step"))
+        base_name, base = base_for(target)
         rows = []
         for x, y in points:
             if time.time() - started > 45:
                 break
             row = [float(x), float(y)]
-            for rtype in rtypes:
-                try:
-                    value = g.getsingleresult(target, rtype, (float(x), float(y)))
-                    value = getattr(value, "value", value)
-                except Exception:
-                    value = None
-                if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-                    row.append(float(value))
-                else:
-                    row.append(None)
-                    missing += 1
+            for k, rtype in enumerate(rtypes):
+                value = _single(g, target, rtype, x, y)
+                if base is not None and value is not None:
+                    before = base[len(rows)][k]
+                    value = value - before if before is not None else None
+                row.append(value)
+            if any(x is None for x in row[2:]):
+                missing += 1  # points, not values
             rows.append(row)
-        tables.append({"phase": v.name_of(target), "rows": rows, "summary": stats(columns, rows)})
+        table = {"phase": v.name_of(target), "rows": rows, "summary": stats(columns, rows)}
+        if base_name:
+            table["relative_to"] = base_name
+        if args.get("along") is not None and len(rows) > 1:
+            table["integral"] = _integrals(columns, rows)
+            table["ends"] = {columns[k]: [rows[0][k], rows[-1][k]] for k in range(2, len(columns))}
+            edges = _edge_warnings(columns, rows)
+            if edges:
+                table["edge_warning"] = edges
+        if rows and all(value is None for row in rows for value in row[2:]):
+            table["note"] = ("No value at any point: the line misses the soil, or Output can no longer read this "
+                             "phase (calculated again in Input since Output opened it: save in Input, then "
+                             "open_results).")
+        if args.get("summary_only"):
+            del table["rows"]
+        tables.append(table)
     out = {"columns": columns, "points": len(points)}
     if len(tables) == 1:
         out.update(tables[0])
     else:
         out["phases"] = tables
+    if relative:
+        out["relative_note"] = ("Values are each phase's minus those of its relative_to phase, point by point "
+                                "(relative_to=\"previous\": each phase's own previous phase).")
     if missing:
         out["points_without_value"] = missing
-        out["note"] = "Null: the point is outside the soil there (excavated, or outside the mesh)."
+        out.setdefault("note", "Null: the point is outside the soil there (excavated, or outside the mesh).")
+    if "integral" in out or any("integral" in t for t in tables):
+        out["integral_note"] = ("integral: each result integrated along the line (trapezoidal rule, value x length, "
+                                "e.g. m3/m for Uy in m), over the segments with values at both ends. For a "
+                                "settlement trough it is the trough area; volume loss = |area| / tunnel area.")
+    return out
+
+
+def _single(g, target, rtype, x, y):
+    try:
+        value = g.getsingleresult(target, rtype, (float(x), float(y)))
+        value = getattr(value, "value", value)
+    except Exception:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _integrals(columns, rows):
+    """{column: trapezoidal integral along the points} for the result columns."""
+
+    out = {}
+    for k in range(2, len(columns)):
+        total, skipped = 0.0, 0
+        for a, b in zip(rows, rows[1:]):
+            if a[k] is None or b[k] is None:
+                skipped += 1
+                continue
+            length = math.hypot(b[0] - a[0], b[1] - a[1])
+            total += 0.5 * (a[k] + b[k]) * length
+        if skipped == len(rows) - 1:
+            out[columns[k]] = None  # no segment with values: no area, not a zero one
+        else:
+            out[columns[k]] = {"value": total, "segments_skipped": skipped} if skipped else total
+    return out
+
+
+def _edge_warnings(columns, rows, share=0.03):
+    """Columns where the values at the ends of the line, taken as a uniform offset over its length, make up more
+    than `share` of the integral (a trough that has not died out at the model's sides)."""
+
+    out = []
+    length = math.hypot(rows[-1][0] - rows[0][0], rows[-1][1] - rows[0][1])
+    integrals = _integrals(columns, rows)
+    for k in range(2, len(columns)):
+        ends = [rows[0][k], rows[-1][k]]
+        total = integrals.get(columns[k])
+        total = total.get("value") if isinstance(total, dict) else total
+        if total in (None, 0) or any(e is None for e in ends):
+            continue
+        offset = 0.5 * (ends[0] + ends[1]) * length
+        if abs(offset) > share * abs(total):
+            out.append("%s is %s and %s at the ends of the line: as a uniform offset over its %.1f m that is %.0f %% "
+                       "of the integral (%.4g). Report it, subtract it (integral - offset = %.4g), or use a wider "
+                       "line/model." % (columns[k], ends[0], ends[1], length, 100 * abs(offset / total), offset,
+                                        total - offset))
     return out
 
 
@@ -484,9 +643,26 @@ def get_curve(s, args):
                     "calculating; reached values exist for every step."}
 
 
-def _orientation(dx, dy, nodes):
+def _curved(xs, ys, share=0.05):
+    """Whether the points bend away from the chord between the two farthest of them (a tunnel lining arc)."""
+
+    points = list(zip(xs, ys))[:400]
+    if len(points) < 3:
+        return False
+    a, b = max(((p, q) for i, p in enumerate(points) for q in points[i + 1:]),
+               key=lambda pq: (pq[0][0] - pq[1][0]) ** 2 + (pq[0][1] - pq[1][1]) ** 2)
+    chord = math.hypot(b[0] - a[0], b[1] - a[1])
+    if chord < 1e-9:
+        return False
+    off = max(abs((b[0] - a[0]) * (a[1] - p[1]) - (a[0] - p[0]) * (b[1] - a[1])) / chord for p in points)
+    return off > share * chord
+
+
+def _orientation(dx, dy, nodes, xs=None, ys=None):
     if nodes <= 1 or (dx < 1e-6 and dy < 1e-6):
         return "point"
+    if xs and ys and _curved(xs, ys):
+        return "curved"
     if dx < 0.1 * dy:
         return "vertical"
     if dy < 0.1 * dx:
@@ -534,7 +710,7 @@ def list_structures(s, args):
             dx, dy = max(xs) - min(xs), max(ys) - min(ys)
             structures.append({"name": name, "kind": kind, "x_range": [round(min(xs), 4), round(max(xs), 4)],
                                "y_range": [round(min(ys), 4), round(max(ys), 4)], "nodes": len(xs),
-                               "orientation": _orientation(dx, dy, len(xs))})
+                               "orientation": _orientation(dx, dy, len(xs), xs, ys)})
     return {"phase": v.name_of(phase), "structures": structures, "inactive": inactive}
 
 
@@ -714,7 +890,8 @@ def export_results(s, args):
                 for handle, _, path, rows in writers.values():
                     handle.close()
                     files.append({"file": os.path.basename(path), "rows": rows})
-        out = {"kind": kind, "folder": folder, "files": files, "units": UNITS}
+        units = {k: UNITS[k] for k in ("N", "X", "Y")} if kind == "anchors" else UNITS
+        out = {"kind": kind, "folder": folder, "files": files, "units": units}
         if inactive:
             out["inactive"] = inactive
         if no_results:

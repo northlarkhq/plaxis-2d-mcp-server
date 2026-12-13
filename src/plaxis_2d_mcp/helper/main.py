@@ -27,9 +27,9 @@ if __package__ in (None, ""):
 
 from plaxis_2d_mcp import __version__  # noqa: E402
 from plaxis_2d_mcp.helper import errors, session as session_module  # noqa: E402
-from plaxis_2d_mcp.helper import ops_calc, ops_check, ops_edit, ops_inspect, ops_plots, ops_project, ops_results  # noqa: E402,E501
+from plaxis_2d_mcp.helper import ops_calc, ops_check, ops_edit, ops_inspect, ops_plots, ops_project, ops_results, ops_tunnel  # noqa: E402,E501
 
-OPERATION_MODULES = [ops_project, ops_inspect, ops_edit, ops_calc, ops_results, ops_plots, ops_check]
+OPERATION_MODULES = [ops_project, ops_inspect, ops_edit, ops_calc, ops_results, ops_plots, ops_check, ops_tunnel]
 
 
 def build_session(program, server_factory=None):

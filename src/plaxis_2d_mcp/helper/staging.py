@@ -8,10 +8,16 @@ from . import values as v
 # Conditions changes Active), and Behaviour and Distribution come before the values they use. A name ending in
 # "?" is read only on objects that have it.
 _FLOW_HEAD = ("Href", "Hinc", "h_start", "h_end")
+_BOUNDARIES = ("BoundaryXMin", "BoundaryXMax", "BoundaryYMin", "BoundaryYMax")
 _FLOW_DISCHARGE = ("Discharge", "Qref", "Qinc", "q_start", "q_end")
 CATALOG = (
     ("soil", ("Soils",), ("Active", "Material")),
-    ("water_conditions", None, ("Conditions", "Active")),
+    # model-wide objects (a collection name starting with "=" is one object of the model)
+    ("global_water", ("=Water",), ("GlobalWaterLevel",)),
+    ("flow_model_bc", ("=GroundwaterFlow",), _BOUNDARIES),
+    ("deformation_bc", ("=Deformations",), ("UseDefaultFixities",) + _BOUNDARIES),
+    # Level is used by "Head", Pref/Pinc/RefPos by "User-defined" (e.g. a tunnel's grout pressure)
+    ("water_conditions", None, ("Conditions", "Active", "Level?", "Pref?", "Pinc?", "RefPos?")),
     ("flow_bc", ("GroundwaterFlowBCs",), ("Active", "Behaviour", "Distribution") + _FLOW_HEAD + ("RefPos",) +
      _FLOW_DISCHARGE),
     ("interface", ("Interfaces",), ("Active", "ActiveInFlow", "Permeable")),
@@ -21,16 +27,19 @@ CATALOG = (
     ("line_displacement", ("LineDisplacements",), ("Active", "Distribution?", "Displacement_x?", "Displacement_y?",
                                                    "ux_start?", "uy_start?", "ux_end?", "uy_end?")),
     ("plate", ("Plates",), ("Active", "Material")),
+    ("line_contraction", ("LineContractions",), ("Active", "C")),  # a tunnel lining's contraction, C in %
     ("anchor", ("NodeToNodeAnchors", "FixedEndAnchors"), ("Active", "Material", "AdjustPrestress",
                                                           "PrestressForce")),
     ("embedded_beam", ("EmbeddedBeamRows", "EmbeddedBeams"), ("Active", "Material")),
     ("geogrid", ("Geogrids",), ("Active", "Material")),
 )
 KINDS = tuple(kind for kind, _, _ in CATALOG)
+# kinds that are about pore pressures (not used by a phase that takes its pressures from the previous phase)
+WATER_KINDS = ("water_conditions", "flow_bc", "global_water", "flow_model_bc")
 PORE_PRESSURES_FROM_PREVIOUS = 1  # Phase.PorePresCalcType: the phase takes the previous phase's pore pressures
 NOT_USED = "(not used)"  # shown for a value the object's Behaviour or Distribution does not use in that phase
 # the properties that decide which other values of an object are used
-GOVERNING = {"flow_bc": ("Behaviour", "Distribution"), "line_load": ("Distribution",),
+GOVERNING = {"flow_bc": ("Behaviour", "Distribution"), "line_load": ("Distribution",), "anchor": ("AdjustPrestress",), "water_conditions": ("Conditions",),
              "line_displacement": ("Distribution",)}
 
 
@@ -58,6 +67,10 @@ def props_of(item, props):
 
 def governs(kind, prop):
     return prop in GOVERNING.get(kind, ())
+
+
+def _bare(text):
+    return "".join(c for c in text.lower() if c.isalnum())
 
 
 def _norm(value):
@@ -96,6 +109,13 @@ def used(kind, prop, mode):
         if "uniform" in distribution:
             return prop in ("Href", "Discharge", "Qref")
         return True
+    if kind == "water_conditions" and prop in ("Level", "Pref", "Pinc", "RefPos"):
+        conditions = _norm(mode.get("Conditions"))
+        if not conditions:
+            return True
+        return conditions == "head" if prop == "Level" else conditions in ("userdefined", "user-defined")
+    if kind == "anchor" and prop == "PrestressForce":  # the prestress acts only where it is adjusted
+        return mode.get("AdjustPrestress") is not False
     if kind in ("line_load", "line_displacement") and prop.endswith("_end"):
         return _norm(mode.get("Distribution")) != "uniform"
     return True
@@ -114,6 +134,10 @@ def kind_of(item):
         return "line_load"
     if {"Distribution", "ux_start"} <= names or {"Distribution", "uy_start"} <= names:
         return "line_displacement"
+    if {"Conditions", "Pref", "Pinc", "RefPos"} <= names:
+        return "water_conditions"
+    if {"AdjustPrestress", "PrestressForce"} <= names:
+        return "anchor"
     return None
 
 
@@ -149,6 +173,14 @@ def objects(g, kind, collections):
     from .ops_inspect import water_conditions, _items  # late import: ops_inspect imports nothing from here
     if collections is None:
         return [item for _, _, item in water_conditions(g)]
+    if all(c.startswith("=") for c in collections):
+        found = []
+        for c in collections:
+            try:
+                found.append(getattr(g, c[1:]))
+            except Exception:
+                pass
+        return found
     return [item for _, _, item in _items(g, collections)]
 
 
@@ -218,8 +250,8 @@ def same(a, b):
             return abs(float(a) - float(b)) <= 1e-9 * max(1.0, abs(float(a)), abs(float(b)))
         except (TypeError, ValueError):
             return False
-    if isinstance(a, str) and isinstance(b, str):
-        return a.replace(" ", "").lower() == b.replace(" ", "").lower()
+    if isinstance(a, str) and isinstance(b, str):  # "Mohr-Coulomb" and PLAXIS's "mohrcoulomb" are the same
+        return _bare(a) == _bare(b)
     return a == b
 
 

@@ -14,6 +14,21 @@ _NEEDS_NO_CONNECTION = frozenset(("hello", "connect", "disconnect", "status", "j
 _KEEP_JOBS = 25
 
 
+# Input operations that work with phases; others need it only when given a phase
+_PHASE_OPS = frozenset(("list_phases", "set_active", "copy_staging", "compare_phases", "check_model", "create_phase",
+                        "delete_phase", "calculate", "open_results", "calculation_log", "factor_links",
+                        "find_phases", "phase_settings"))
+
+
+def _uses_phases(op, args):
+    if op in _PHASE_OPS or any(args.get(k) for k in ("phase", "phases", "reference_phase")):
+        return True
+    changes = [c for c in (args.get("changes") or []) if isinstance(c, dict)]
+    paths = [args.get("path")] + list(args.get("paths") or []) + [c.get("path") for c in changes]
+    return any(c.get("phase") for c in changes) or \
+        any(isinstance(p, str) and p.startswith(("Phase", "InitialPhase")) for p in paths)
+
+
 def default_server_factory(host, port, password, request_timeout):
     """Open a connection with PLAXIS's own scripting package."""
 
@@ -22,7 +37,10 @@ def default_server_factory(host, port, password, request_timeout):
     except ImportError:
         raise HelperError("PLXSCRIPTING_MISSING", "This Python has no plxscripting package; it is not "
                                                   "PLAXIS's Python. Set the PLAXIS Python path in the settings.")
-    return new_server(host, port, password=password, timeout=10.0, request_timeout=request_timeout)
+    server, g = new_server(host, port, password=password, timeout=10.0, request_timeout=request_timeout)
+    from .enums import patch
+    patch(server)  # enumeration tables per value, not per type name (Deformations vs flow BoundaryXMin)
+    return server, g
 
 
 class Job(object):
@@ -49,6 +67,8 @@ class Job(object):
     def view(self, with_result=True):
         out = {"job_id": self.id, "kind": self.kind, "state": self.state, "args": self.args,
                "elapsed_seconds": round((self.finished or time.time()) - self.created, 1)}
+        if self.finished:
+            out["finished_at"] = self.finished  # epoch seconds: when it really ended, however late it is read
         if self.current:
             out["current"] = self.current
         if self.progress and not (with_result and self.result is not None):
@@ -102,6 +122,8 @@ class Session(object):
             self.require_connection()
             self._reset_caches()
             self._ping()
+            if self.program == "input" and _uses_phases(op, args or {}):
+                self._show_phases()
         try:
             return func(self, args or {})
         except HelperError:
@@ -113,6 +135,24 @@ class Session(object):
                     "Open the results with open_results (from Input) or open_project(target=\"output\")."
                     if self.program == "output" else "Open one with open_project."))
             raise
+
+    def _show_phases(self):
+        """PLAXIS Input lists phases (and staged objects such as water conditions) only in staged construction
+        and flow conditions; in soil, structures or mesh mode g.Phases is missing. Switch when it is."""
+
+        g = self.g
+        try:
+            g.Phases
+            return
+        except Exception:
+            pass
+        try:
+            g.gotostages()
+            g.Phases
+        except Exception:
+            raise HelperError("NO_PHASES_YET", "PLAXIS Input shows phases only in staged construction, which it opens "
+                                               "once the mesh is generated: build the model and run generate_mesh "
+                                               "first.")
 
     def _guard_busy(self, op, kind):
         job = self.active_job

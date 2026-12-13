@@ -270,8 +270,10 @@ def test_open_results_needs_a_calculated_phase(input_session, tmp_path):
     project = tmp_path / "m.p2dx"
     wait(input_session, input_session.handle("save_project", {"path": str(project)}))
     out = wait(input_session, input_session.handle("open_results", {}))
-    assert out["result"] == {"phase": "Phase_1", "reply": 10001, "identification": "Wall installation",
-                             "project": "m"}
+    result = dict(out["result"])
+    assert result.pop("marked_for_calculation") == ["Phase_2"] and "results_note" in result  # not calculated
+    result.pop("results_note")
+    assert result == {"phase": "Phase_1", "reply": 10001, "identification": "Wall installation", "project": "m"}
     with pytest.raises(HelperError):
         input_session.handle("open_results", {"phases": ["Nope"]})
     failed = wait(input_session, input_session.handle("open_results", {"phases": ["Phase_2"]}))

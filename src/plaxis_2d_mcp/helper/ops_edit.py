@@ -70,6 +70,8 @@ def set_values(s, args):
     default_phase = args.get("phase")
     g = s.g
     results, failed = [], 0
+    touched = []
+    phase_names = {v.name_of(p) for p in list(v.get(g, "Phases") or [])}
     for change in changes:
         row = {k: change.get(k) for k in ("path", "property", "phase") if change.get(k) is not None}
         try:
@@ -81,7 +83,10 @@ def set_values(s, args):
             for part in parts[:-1]:
                 owner = v.resolve(owner, part)
             name = parts[-1]
-            if not v.member(owner, name)[0]:
+            present = v.member(owner, name)[0]
+            if not present and v.refresh(owner):  # members appear after some changes (EA once MaterialType set)
+                present = v.member(owner, name)[0]
+            if not present:
                 close = [m for m in v.members(owner) if name.lower()[:6] in m.lower()][:8]
                 raise HelperError("NOT_FOUND", "%s has no property %r%s." % (
                     change.get("path") or "The model", prop,
@@ -91,14 +96,46 @@ def set_values(s, args):
             if phase_name is not None:
                 phase = find_phase(g, phase_name)
                 row["phase"] = v.name_of(phase)
-                row["before"] = staging.cell(owner, name, phase)[0]
-                row["method"] = staging.write(g, owner, name, phase, value)
-                shown, raw = staging.cell(owner, name, phase)
+                before = staging.cell(owner, name, phase)[0]
+                pieces = _pieces(g, owner) if isinstance(before, list) else []
+                if pieces:
+                    # a feature's own name (FixedEndAnchor_1) reads a list over its staged pieces
+                    # (FixedEndAnchor_1_1 ...), but PLAXIS sets staged values only on the pieces
+                    row["before"] = _one(before)
+                    methods = [staging.write(g, piece, name, phase, value) for piece in pieces]
+                    row["method"] = methods[0]
+                    row["applied_to"] = [v.name_of(piece) for piece in pieces]
+                    cells = [staging.cell(piece, name, phase) for piece in pieces]
+                    shown = _one([c[0] for c in cells])
+                    raw = cells[0][1] if len(cells) == 1 else None
+                else:
+                    row["before"] = _one(before)
+                    row["method"] = staging.write(g, owner, name, phase, value)
+                    shown, raw = staging.cell(owner, name, phase)
+                    shown = _one(shown)
+            elif isinstance(v.get(owner, name), list) and _pieces(g, owner):
+                # in mesh/staged modes a model object's name (Polycurve_1) reads a list over its pieces
+                # (Polycurve_1_1 ...) and PLAXIS refuses the set on it ("Unknown property"): set the pieces
+                pieces = _pieces(g, owner)
+                row["before"] = _one(v.get(owner, name))
+                methods = [_set_plain(piece, name, value) for piece in pieces]
+                row["method"] = methods[0]
+                row["applied_to"] = [v.name_of(piece) for piece in pieces]
+                shown = _one([v.shown(piece, name) for piece in pieces])
+                raw = getattr(pieces[0], name, None) if len(pieces) == 1 else None
             else:
                 row["before"] = v.shown(owner, name)  # enumerations as PLAXIS's text, like the readback
+                old_name = v.name_of(owner)
                 row["method"] = _set_plain(owner, name, value)
+                if name in _MATERIAL_FIRST:
+                    v.refresh(owner)  # the object's other members change with it
                 raw = getattr(owner, name, None)
                 shown = v.shown(owner, name)
+                new_name = v.name_of(owner)
+                if name == "Identification" and old_name and new_name and new_name != old_name:
+                    row["renamed"] = new_name
+                    row["note"] = ("PLAXIS renamed the object from %s to %s with its Identification: use the new name "
+                                   "in later paths." % (old_name, new_name))
             row["value"] = shown
             if not _matches(v.plain(value), shown, raw):
                 row["warning"] = "PLAXIS accepted the change but reads back %r." % (shown,)
@@ -108,6 +145,11 @@ def set_values(s, args):
                 unused = _unused_note(owner, name, phase)
                 if unused:
                     row["note"] = unused
+            if name != "Identification" and name != "ShouldCalculate":
+                if phase_name is not None:
+                    touched.append(phase)
+                elif str(change.get("path") or "").split(".")[0] in phase_names:
+                    touched.append(v.resolve(g, str(change["path"]).split(".")[0]))
         except HelperError as exc:
             row["error"] = exc.message
             if "read-only" in exc.message and change.get("property", "").startswith("Deform.") and \
@@ -116,8 +158,53 @@ def set_values(s, args):
                                "set Deform.UseDefaultIterationParams to false first (an earlier change in the "
                                "same list).")
             failed += 1
+        except Exception as exc:  # one change must not abort the others
+            row["error"] = "PLAXIS refused the change: %s" % plaxis_text(exc)
+            failed += 1
         results.append(row)
-    return {"changed": len(results) - failed, "failed": failed, "results": results}
+    out = {"changed": len(results) - failed, "failed": failed, "results": results}
+    out.update(mark_for_calculation(g, touched))
+    return out
+
+
+def mark_for_calculation(g, phases):
+    """Mark changed phases, and every phase that continues from them, for calculation.
+
+    PLAXIS's scripting does not do it (seen in 2024.2/2025.1: a calculated phase changed by script keeps
+    ShouldCalculate false and its old results, so a later calculation would run its children on them)."""
+
+    wanted = {v.name_of(p) for p in phases if v.name_of(p)}
+    if not wanted:
+        return {}
+    every = list(v.get(g, "Phases") or [])
+    grew = True
+    while grew:  # the phases that continue from a changed one, at any depth
+        grew = False
+        for phase in every:
+            name, parent = v.name_of(phase), v.name_of(v.get(phase, "PreviousPhase"))
+            if name not in wanted and parent in wanted:
+                wanted.add(name)
+                grew = True
+    marked, failed = [], []
+    for phase in every:
+        name = v.name_of(phase)
+        if name in wanted and v.get(phase, "ShouldCalculate") is False:
+            try:
+                g.set(phase.ShouldCalculate, True)
+                marked.append(name)
+            except Exception as exc:
+                failed.append("%s (%s)" % (name, plaxis_text(exc)))
+    out = {}
+    if marked:
+        out["marked_for_calculation"] = marked
+        out["calculation_note"] = ("These phases had results; they (and the phases that continue from them) are now "
+                                   "marked for calculation, so calculate() runs them again. Their old results stay "
+                                   "in Output until then.")
+    if failed:
+        out["mark_failed"] = failed
+        out["calculation_note"] = ("Could not mark %s for calculation: calculate them explicitly "
+                                   "(calculate(phases=[...]))." % ", ".join(failed))
+    return out
 
 
 def _unused_note(owner, name, phase):
@@ -150,6 +237,74 @@ def _set_plain(owner, name, value):
 
 # -- set_active -------------------------------------------------------------------------------------
 
+def _read_back(obj, props):
+    """The properties just set, as PLAXIS reads them back (it may scale or convert some)."""
+
+    v.refresh(obj)
+    return {key: v.shown(obj, key) for key in props}
+
+
+def _pieces(g, feature):
+    """The staged pieces of a feature in staged construction (Plate_1 -> Plate_1_1, Plate_1_2 ...)."""
+
+    name = v.name_of(feature)
+    if not name:
+        return []
+    found = []
+    for index in range(1, 1000):
+        try:
+            found.append(getattr(g, "%s_%d" % (name, index)))
+        except Exception:
+            break
+    return found
+
+
+def _flat(value):
+    if isinstance(value, (list, tuple)):
+        return [x for item in value for x in _flat(item)]
+    return [value]
+
+
+def _one(value):
+    """A read-back that is a list of equal values (a geometric object's features) as that one value."""
+
+    flat = _flat(value)
+    return flat[0] if isinstance(value, (list, tuple)) and flat and all(x == flat[0] for x in flat) else value
+
+
+def _features_inside(g, item, tolerance=1e-3):
+    """Staged structural pieces (plates, interfaces, line contractions) inside a geometric object's box (a tunnel,
+    which has no features of its own in staged construction)."""
+
+    from .ops_inspect import bounding_box
+    box = bounding_box(item)
+    if not box:
+        return []
+    found = []
+    for collection in ("Plates", "Interfaces", "LineContractions"):
+        for piece in list(v.get(g, collection) or []):
+            if not v.member(piece, "Active")[0]:
+                continue
+            b = bounding_box(piece)
+            if b and b["xmin"] >= box["xmin"] - tolerance and b["xmax"] <= box["xmax"] + tolerance and \
+                    b["ymin"] >= box["ymin"] - tolerance and b["ymax"] <= box["ymax"] + tolerance:
+                found.append(piece)
+    return found
+
+
+def _flow_active(g, phases):
+    """{(flow boundary, phase): its own Active value} for every flow boundary."""
+
+    out = {}
+    for item in staging.objects(g, "flow_bc", ("GroundwaterFlowBCs",)):
+        for phase in phases:
+            try:
+                out[(v.name_of(item), v.name_of(phase))] = _one(staging.cell(item, "Active", phase)[0])
+            except HelperError:
+                continue
+    return out
+
+
 def set_active(s, args):
     _require_input(s)
     g = s.g
@@ -158,19 +313,128 @@ def set_active(s, args):
     if not items or not phases:
         raise HelperError("INVALID_ARGUMENT", "objects and phases are both required.")
     active = bool(args.get("active", True))
-    try:
-        (g.activate if active else g.deactivate)(items, phases)
-    except Exception as exc:
-        raise from_plaxis(exc, "PLAXIS could not %s them." % ("activate" if active else "deactivate"))
+    command = g.activate if active else g.deactivate
+    failures, methods = [], set()
+    geometric = [item for item in items if not v.member(item, "Active")[0]]
+    flow_before = _flow_active(g, phases) if geometric else None
+    before = _active_values(g, items, phases)  # to mark phases for calculation only when something changed
+    # PLAXIS refuses some list forms ("Invalid parameters", e.g. one object in 26 phases): one phase at a time,
+    # then one object at a time, then the staged Active value itself
+    for phase in phases:
+        try:
+            command(items, phase)
+            methods.add("grouped")
+            continue
+        except Exception:
+            pass
+        for item in items:
+            try:
+                command(item, phase)
+                methods.add("one by one")
+            except Exception as exc:
+                if v.member(item, "Active")[0]:
+                    try:
+                        staging.write(g, item, "Active", phase, active)
+                        methods.add("Active value")
+                        continue
+                    except HelperError:
+                        pass
+                failures.append({"object": v.name_of(item), "phase": v.name_of(phase),
+                                 "error": from_plaxis(exc, "refused").message})
+    if failures and len(failures) == len(items) * len(phases):
+        raise HelperError("PLAXIS_ERROR", "PLAXIS could not %s any of them: %s"
+                          % ("activate" if active else "deactivate", failures[0]["error"]))
     readback = []
     for item in items:
         row = {"object": v.name_of(item)}
         if v.member(item, "Active")[0]:
-            row["Active"] = [staging.cell(item, "Active", ph)[0] for ph in phases]
+            row["Active"] = [_one(staging.cell(item, "Active", ph)[0]) for ph in phases]
+            wrong = [v.name_of(ph) for ph, value in zip(phases, row["Active"])
+                     if any(x is not None and x is not active for x in _flat(value))]
+            if wrong:
+                row["warning"] = "Active reads back %s in %s." % (not active, ", ".join(wrong))
         else:
-            row["note"] = "A geometric object: PLAXIS switched the features on it."
+            features = [n for n in (v.name_of(f) for f in (v.get(item, "UserFeatures") or [])) if n]
+            if features:
+                row["features"] = features
+            closed = v.member(item, "Area")[0] and v.member(item, "Length")[0]  # a tunnel (closed curve)
+            inside = _features_inside(g, item) if closed and not features else []
+            if inside:  # a tunnel: its lining pieces, read back
+                row["lining"] = {}
+                wrong = []
+                for piece in inside:
+                    values = [_one(staging.cell(piece, "Active", ph)[0]) for ph in phases]
+                    row["lining"][v.name_of(piece)] = values[0] if len(values) == 1 else values
+                    if any(x is not None and x is not active for x in _flat(values)):
+                        wrong.append(v.name_of(piece))
+                if wrong:
+                    row["warning"] = "Active reads back %s for %s." % (not active, ", ".join(wrong))
+                contraction, contraction_state = {}, []
+                for piece in inside:  # the contraction that acts now that the line contractions are switched
+                    if (v.name_of(piece) or "").startswith("LineContraction") and active:
+                        try:
+                            c = [_one(staging.effective(piece, "C", ph)[0]) for ph in phases]
+                            own = [_one(staging.cell(piece, "C", ph)[0]) for ph in phases]
+                        except HelperError:
+                            continue
+                        contraction[v.name_of(piece)] = c[0] if len(c) == 1 else c
+                        set_here = any(o is not None for o in _flat(own))
+                        if set_here or any(isinstance(x, (int, float)) and x for x in _flat(c)):
+                            contraction_state.append((set_here, c))
+                if contraction:
+                    row["contraction_C"] = contraction
+                    if any(isinstance(x, (int, float)) and x for _, c in contraction_state for x in _flat(c)):
+                        row["contraction_note"] = (
+                            "C (%) is a total: an inherited C adds no further contraction; a C set or changed in "
+                            "this phase contracts the lining now. In a grout pressure lining phase C should be 0.")
+            row["note"] = ("A geometric object: PLAXIS switched every feature on it, including any groundwater flow "
+                           "boundary (seepage by default) and the interfaces' flow settings. Check "
+                           "list_objects(kind=\"flow_bc\", phase=...) and switch the objects themselves instead if "
+                           "only some features should change.")
         readback.append(row)
-    return {"active": active, "phases": [v.name_of(p) for p in phases], "objects": readback}
+    flow_switched = []
+    if flow_before is not None:
+        flow_after = _flow_active(g, phases)
+        changed = [{"object": key[0], "phase": key[1], "Active": flow_after[key]}
+                   for key in sorted(flow_after) if flow_after[key] != flow_before.get(key)]
+        flow_switched = changed
+    out = {"active": active, "phases": [v.name_of(p) for p in phases], "objects": readback,
+           "method": ", ".join(sorted(methods))}
+    if flow_switched:
+        out["flow_boundaries_switched"] = flow_switched[:100]
+        out["flow_note"] = ("%d flow boundary value(s) changed with the geometric objects; switch off any that should "
+                            "not act (e.g. inside the model), or set the plate and interfaces (Plate_1, "
+                            "PositiveInterface_1 ...) instead of the line." % len(flow_switched))
+    if failures:
+        out["failures"] = failures
+    after = _active_values(g, items, phases)
+    changed = [ph for ph in phases if before is None or after is None or flow_switched or
+               any(before[key] != after[key] for key in before if key[1] == v.name_of(ph))]
+    out.update(mark_for_calculation(g, changed))
+    return out
+
+
+def _active_values(g, items, phases):
+    """{(object or piece, phase): Active} for the objects (a tunnel: its lining pieces); None if some other
+    geometric object is among them (its features are not read here)."""
+
+    out = {}
+    for item in items:
+        if v.member(item, "Active")[0]:
+            targets = [item]
+        else:
+            closed = v.member(item, "Area")[0] and v.member(item, "Length")[0]
+            own = [f for f in (v.get(item, "UserFeatures") or []) if v.name_of(f)]
+            targets = _features_inside(g, item) if closed and not own else []
+            if not targets:
+                return None
+        for target in targets:
+            for phase in phases:
+                try:
+                    out[(v.name_of(target), v.name_of(phase))] = repr(staging.cell(target, "Active", phase)[0])
+                except HelperError:
+                    return None
+    return out
 
 
 # -- create -----------------------------------------------------------------------------------------
@@ -184,6 +448,13 @@ def _vertex(g, vertex):
             and all(isinstance(n, (int, float)) and not isinstance(n, bool) for n in vertex)):
         return (float(vertex[0]), float(vertex[1]))
     raise HelperError("INVALID_ARGUMENT", "A point is [x, y] or the name of an existing point, not %r." % (vertex,))
+
+
+def _names(g, collection):
+    try:
+        return [v.name_of(item) for item in getattr(g, collection)]
+    except Exception:
+        return []
 
 
 def _created(reply):
@@ -200,6 +471,16 @@ def _plate_material_properties(pairs):
     return {k: val for k, val in pairs.items() if k not in skipped}, skipped
 
 
+# Material properties that decide which other properties exist (an anchor's EA only exists once MaterialType is
+# Elastic, a soil's parameters follow SoilModel): PLAXIS needs them before the rest.
+_MATERIAL_FIRST = ("MaterialType", "SoilModel", "DrainageType", "Isotropic")
+
+
+def _material_order(props):
+    first = [k for k in _MATERIAL_FIRST if k in props]
+    return first + [k for k in props if k not in first]
+
+
 def create(s, args):
     _require_input(s)
     g = s.g
@@ -214,14 +495,21 @@ def create(s, args):
         if material_type == "plate":
             props, skipped = _plate_material_properties(props)
         pairs = []
-        for key, val in props.items():
-            pairs.extend([key, v.resolve_argument(g, val)])
+        for key in _material_order(props):
+            pairs.extend([key, v.resolve_argument(g, props[key])])
         try:
             reply = getattr(g, MATERIAL_COMMANDS[material_type])(*pairs)
         except Exception as exc:
             raise from_plaxis(exc, "PLAXIS could not create the %s material." % material_type)
         created = _created(reply)
         out["created"] = [v.name_of(c) for c in created]
+        if created:
+            out["object"] = v.name_of(created[-1])
+            out["identification"] = v.plain(v.get(created[-1], "Identification"))
+            out["values"] = _read_back(created[-1], props)
+            if props.get("Identification") and out["object"] != props["Identification"]:
+                out["name_note"] = ("PLAXIS named the object %s (from the Identification %r): use that name in "
+                                    "paths and refs." % (out["object"], props["Identification"]))
         if skipped:
             out["skipped_properties"] = skipped
             out["note"] = "EA2/EI2 of an isotropic plate follow from EA/EI; pass Isotropic=false to set them."
@@ -245,11 +533,31 @@ def create(s, args):
                                               "%ss)." % (kind, built_from))
     if kind == "interface":
         command = "neginterface" if args.get("side") == "negative" else "posinterface"
+    layers_before = _names(g, "Soillayers") if kind == "soil_layer" else None
     try:
         reply = getattr(g, command)(*call_args)
     except Exception as exc:
         raise from_plaxis(exc, "PLAXIS could not create the %s." % kind.replace("_", " "))
     created = _created(reply)
+    if layers_before is not None:
+        # PLAXIS answers with every borehole polygon; the useful names are the new layer's
+        new_layers = [n for n in _names(g, "Soillayers") if n not in layers_before]
+        if new_layers:
+            layer = v.resolve(g, new_layers[-1])
+            out["created"] = new_layers
+            out["object"] = new_layers[-1]
+            zones = [{"top": v.get(z, "Top"), "bottom": v.get(z, "Bottom")} for z in (v.get(layer, "Zones") or [])]
+            out["zones"] = zones
+            soil = v.name_of(v.get(layer, "Soil"))
+            if soil:
+                out["soil"] = soil
+            out["note"] = ("Set the levels with set_values on %s.Zones[0] properties Top and Bottom (one zone per "
+                           "borehole; each layer's top follows the bottom of the layer above, so set the first top "
+                           "and every bottom). Give the soil its material with set_values(path=\"%s\", "
+                           "property=\"Material\"); in staged construction it is split into %s_1, %s_2 ..."
+                           % (new_layers[-1], soil or "Soil_<n>", soil or "Soil_<n>", soil or "Soil_<n>"))
+            out["mode"] = mode
+            return out
     if not created:
         out["created"] = []
         out["reply"] = v.plain(reply)
@@ -259,7 +567,18 @@ def create(s, args):
         try:
             g.rename(main, args["name"])
         except Exception as exc:
-            out["rename_error"] = plaxis_text(exc)
+            # PLAXIS names are letters, digits and underscores: "WL_111.5" -> "WL_111_5"
+            safe = "".join(c if c.isalnum() or c == "_" else "_" for c in str(args["name"]))
+            if safe and safe[0].isdigit():
+                safe = "_" + safe
+            try:
+                if safe == args["name"]:
+                    raise exc
+                g.rename(main, safe)
+                out["name_note"] = ("PLAXIS names take only letters, digits and underscores: named %s instead of "
+                                    "%r." % (safe, args["name"]))
+            except Exception:
+                out["rename_error"] = plaxis_text(exc)
     if args.get("material"):
         try:
             g.setmaterial([main], v.resolve(g, args["material"]))
@@ -271,6 +590,7 @@ def create(s, args):
             pairs.extend([key, v.resolve_argument(g, val)])
         try:
             main.setproperties(*pairs)
+            out["values"] = _read_back(main, args["properties"])
         except Exception as exc:
             out["properties_error"] = plaxis_text(exc)
     out["created"] = [v.name_of(c) for c in created]
@@ -411,8 +731,34 @@ def run_command(s, args):
     try:
         reply = func(*arguments)
     except Exception as exc:
+        if len(arguments) == 1 and isinstance(arguments[0], list) and len(arguments[0]) > 1:
+            # a list given as one argument where PLAXIS wants one object per call (e.g. delete)
+            return _run_for_each(command, func, arguments[0], args, exc)
         raise from_plaxis(exc, "%s failed." % command)
     return {"command": command, "path": args.get("path") or "(the model)", "result": v.plain(reply)}
+
+
+def _run_for_each(command, func, items, args, first_error):
+    try:
+        reply = func(*items)  # the list as separate arguments
+        return {"command": command, "path": args.get("path") or "(the model)", "result": v.plain(reply),
+                "note": "PLAXIS refused the list as one argument; it was passed as separate arguments."}
+    except Exception:
+        pass
+    results, failures = [], []
+    for item in items:
+        name = v.name_of(item) or v.plain(item)
+        try:
+            results.append({"argument": name, "result": v.plain(func(item))})
+        except Exception as exc:
+            failures.append({"argument": name, "error": from_plaxis(exc, "%s failed." % command).message})
+    if not results:
+        raise from_plaxis(first_error, "%s failed for the list and for each item." % command)
+    out = {"command": command, "path": args.get("path") or "(the model)", "results": results,
+           "note": "PLAXIS refused the list in one call; the command ran once per item."}
+    if failures:
+        out["failures"] = failures
+    return out
 
 
 # -- copy_staging and compare_phases -------------------------------------------------------------------
@@ -494,6 +840,9 @@ def copy_staging(s, args):
         if len(report["changes"]) > 200:
             report["changes"] = report["changes"][:200]
             report["changes_truncated"] = True
+        if not dry_run and report["changes"]:
+            report.update(mark_for_calculation(g, [t for t in targets
+                                                   if any(c["phase"] == v.name_of(t) for c in report["changes"])]))
         report["note"] = ("Unset (null) target values that already inherit the right value are left alone "
                           "(left_inherited); fill_inherited=true writes them too. Values the source phase's "
                           "Behaviour/Distribution does not use are not copied (not_used).")
@@ -580,7 +929,7 @@ def compare_phases(s, args):
                     compared += 1
                     if staging.same(va, vb):
                         continue
-                    if ignore_water and kind in ("water_conditions", "flow_bc"):
+                    if ignore_water and kind in staging.WATER_KINDS:
                         water_ignored += 1
                         continue
                     diffs.append({"kind": kind, "object": v.name_of(item), "property": prop,

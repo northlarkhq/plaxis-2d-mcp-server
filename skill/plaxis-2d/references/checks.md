@@ -9,7 +9,7 @@ Run these with read-only tools and report the result as a table: passed / check 
    - every phase's parent exists and is the intended previous stage; no stage is skipped;
    - branches (accidental cases, safety phases, alternatives) start from the intended stage;
    - identifications describe what each phase does.
-3. **Chain**: `check_model(check="phase_chain", phases=[changed phases] or "all")`. Each phase's differences against its parent match its name; nothing reverts (backfill to original soil, removed strut back on, excavated soil back on); no phase flagged as staged from a suspect parent. Water differences in phases using pressures from the previous phase are ignored and fine.
+3. **Chain**: `check_model(check="phase_chain", phases=[changed phases] or "all")`. Each phase's differences against its parent match its name; nothing reverts (backfill to original soil, removed strut back on, excavated soil back on); no phase flagged as staged from a suspect parent. Water differences in phases using pressures from the previous phase are ignored and fine. Each phase also lists `settings_changed` (pore pressure type, displacement reset ...) against its parent; a prestress shows as `(not used)` in phases where `AdjustPrestress` is false, which is normal after the install phase.
 4. **Calculation settings**:
    - initial phase: K0 procedure (or gravity loading where K0 is not appropriate);
    - construction phases: Plastic (or Consolidation where time matters);

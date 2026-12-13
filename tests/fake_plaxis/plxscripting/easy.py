@@ -394,19 +394,21 @@ class Global(object):
     def anchormat(self, *pairs):
         return self._material("AnchorMat", "AnchorMat", *pairs)
 
-    def activate(self, items, phases):
+    def _switch(self, items, phases, value):
         self._check()
+        items = items if isinstance(items, list) else [items]
+        if isinstance(phases, list) and len(phases) > 1 and os.environ.get("FAKE_PLAXIS_NO_PHASE_LISTS"):
+            raise PlxScriptingError("Unsuccessful command:\nInvalid parameters")  # as PLAXIS 2025 did (M-19)
         for item in items:
-            for phase in phases:
-                item.Active[phase] = True
+            for phase in (phases if isinstance(phases, list) else [phases]):
+                item.Active[phase] = value
         return "OK"
 
+    def activate(self, items, phases):
+        return self._switch(items, phases, True)
+
     def deactivate(self, items, phases):
-        self._check()
-        for item in items:
-            for phase in phases:
-                item.Active[phase] = False
-        return "OK"
+        return self._switch(items, phases, False)
 
     def set(self, props, phase, value):
         self._check()

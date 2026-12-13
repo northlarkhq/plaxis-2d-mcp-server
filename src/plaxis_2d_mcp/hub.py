@@ -19,7 +19,12 @@ PROGRAMS = ("input", "output")
 _OUTPUT_READS = frozenset(("project_info", "list_phases", "get_results", "list_steps", "list_structures",
                            "get_curve", "export_plot"))
 _RECONNECT_CODES = frozenset(("NOT_CONNECTED", "HELPER_STOPPED"))
+# project changes in Input that Output must not be busy for (see Hub._refuse_while_output_busy)
+_INPUT_PROJECT_CHANGES = frozenset(("save_project", "open_project", "new_project", "close_project",
+                                    "recover_project"))
 _JOB_STATES_DONE = frozenset(("done", "failed", "cancelled"))
+# Output calls that do not work on the project (so a save in Input may run meanwhile)
+_OUTPUT_LIGHT = frozenset(("hello", "status", "job_status", "cancel_job", "connect", "disconnect"))
 
 
 def shows_view(title: str, expected: str) -> bool:
@@ -47,6 +52,12 @@ def _hide(path: Path) -> None:
         pass  # cosmetic only
 
 
+_STRUCTURE_VIEWS = frozenset(("Plate", "Plates", "Geogrid", "Geogrids", "Interface", "Interfaces", "Anchor", "Anchors",
+                               "NodeToNodeAnchor", "FixedEndAnchor", "EmbeddedBeam", "EmbeddedBeamRow",
+                               "Embedded beam", "Embedded beam row", "Node-to-node anchor", "Fixed-end anchor",
+                               "Structures"))
+
+
 def output_view(title: str | None) -> dict:
     """What Output shows, from its window title: "... - [<project> - Calculation results, <phase> [Phase_n] ...".
     PLAXIS cuts long titles short, so parts may be missing."""
@@ -62,7 +73,12 @@ def output_view(title: str | None) -> dict:
         phase = re.search(r"Calculation results, (.*?) \[(Phase_\d+|InitialPhase)\]", shown)
         if phase:
             out["phase_shown"] = phase.group(2)
-            out["phase_identification"] = phase.group(1)
+            identification = phase.group(1)
+            # a structure view puts its kind first: "Plate, P10 Excavate to 94"
+            view, sep, rest = identification.partition(", ")
+            if sep and view in _STRUCTURE_VIEWS:
+                out["view"], identification = view, rest
+            out["phase_identification"] = identification
     return out
 
 
@@ -92,7 +108,10 @@ class Hub:
         self.output_loading_until = 0.0
         self.input_file: str | None = None  # the project open in Input, as last seen
         self.output_opened_at: float | None = None  # when results were last opened in Output through this server
+        self.input_calculated_at: float | None = None  # when a calculation in Input last finished (this server)
+        self.input_saved_at: float | None = None  # when the project was last saved in Input through this server
         self._marked_jobs: set[str] = set()
+        self._output_in_flight: dict[str, int] = {}  # Output operations running now (e.g. export_plot), by name
 
     # -- helpers ------------------------------------------------------------------------------
 
@@ -174,6 +193,23 @@ class Hub:
         if info.get("file"):
             self.workspace.remember_project(info["file"])
             self.input_file = info["file"]
+
+    def close_output_project(self) -> bool:
+        """Close the project shown in Output before Input hands it another one.
+
+        Seen live (2024.2): when Input's view reaches an Output that still shows a project, the new project's plot
+        takes the kind of Output's active plot; after a structure plot (create_plot kind="structure") it is a
+        structure plot that refuses soil results until Output is restarted. With Output's project closed first,
+        the new project gets a model plot."""
+
+        client = self._clients.get("output")
+        if not self._connected.get("output") or client is None or not client.running:
+            return False
+        try:
+            client.request("close_project", {}, timeout=30)
+        except HelperFailure:
+            return False
+        return True
 
     def connect_output_after_view(self, attempts: int = 6, pause: float = 2.0,
                                   ready_seconds: float = 35.0, expect_view: str | None = None) -> dict:
@@ -282,6 +318,14 @@ class Hub:
     def call(self, program: str, op: str, args: dict | None = None, timeout: float | None = None) -> Any:
         """One operation on one program; connects first when needed and once more if the connection was lost."""
 
+        if program == "input" and op in _INPUT_PROJECT_CHANGES:
+            self._refuse_while_output_busy(op)
+            if op in ("new_project", "close_project"):
+                self.input_file = None  # an untitled project until it is saved
+        tracked = program == "output" and op not in _OUTPUT_LIGHT
+        if tracked:
+            with self._lock:
+                self._output_in_flight[op] = self._output_in_flight.get(op, 0) + 1
         try:
             result = self._call(program, op, args, timeout or self.settings.request_timeout)
             if program == "input" and op == "project_info" and isinstance(result, dict) and result.get("file"):
@@ -296,27 +340,83 @@ class Hub:
                 raise HelperFailure("OUTPUT_LOADING", "PLAXIS Output is still opening the results sent from Input "
                                                       "(a large model can take a minute or two) and did not "
                                                       "answer. Wait a moment and try again.", retryable=True) from None
+            if exc.code == "OUTPUT_STALE" and program == "output":
+                shown = self.output_shows_other_project()
+                if shown:
+                    exc.message += (f" PLAXIS Output shows '{shown}', not the project open in Input: open_results "
+                                    f"shows the results of the project in Input.")
+                    exc.args = (exc.message,)
             raise
+        finally:
+            if tracked:
+                with self._lock:
+                    left = self._output_in_flight.get(op, 1) - 1
+                    if left > 0:
+                        self._output_in_flight[op] = left
+                    else:
+                        self._output_in_flight.pop(op, None)
 
-    def mark_output_opened(self) -> None:
-        self.output_opened_at = time.time()
+    def _refuse_while_output_busy(self, op: str) -> None:
+        """Saving (or changing) the project in Input while Output runs a job on it leaves Output waiting on its
+        modal "Data model status" dialog, which stalls the job and no tool can close."""
+
+        with self._lock:
+            running = sorted(self._output_in_flight)
+        if running:
+            raise HelperFailure("OUTPUT_BUSY", f"PLAXIS Output is busy with {', '.join(running)}. {op} in Input now "
+                                f"would make Output stop on its 'Data model status' dialog. Try again when it has "
+                                f"finished.", retryable=True)
+        client = self._clients.get("output")
+        if client is None or not client.running:
+            return
+        try:
+            listing = client.request("job_status", {}, timeout=5)
+        except HelperFailure:
+            return
+        busy = [j for j in listing.get("jobs", []) if j.get("state") in ("queued", "running")]
+        if busy:
+            job = busy[0]
+            raise HelperFailure("OUTPUT_BUSY", f"PLAXIS Output is running job {job.get('job_id')} "
+                                f"({job.get('kind')}). {op} in Input now would make Output stop on its "
+                                f"'Data model status' dialog and stall that job. Wait for it (job_status), or "
+                                f"cancel it (cancel_job), then try again.", retryable=True)
+
+    def mark_output_opened(self, at: float | None = None) -> None:
+        self.output_opened_at = at or time.time()
+
+    def output_shows_other_project(self) -> str | None:
+        """The project Output shows when it is not the one open in Input (from Output's window title), else None."""
+
+        shown = output_view(self._output_title(self.settings.output.port)).get("project") if self._output_title else None
+        if shown and self.input_file:
+            stem = os.path.splitext(os.path.basename(self.input_file))[0]
+            if shown != stem and not stem.startswith(shown) and not shown.startswith(stem):
+                return shown
+        return None
 
     def output_notice(self) -> str | None:
         """Why Output's results may not be those of the project in Input: another project shown, or the project
         saved in Input after Output opened it (after a recalculation Output keeps the old results until reopened)."""
 
         notes = []
-        shown = output_view(self._output_title(self.settings.output.port)).get("project") if self._output_title else None
-        if shown and self.input_file:
+        shown = self.output_shows_other_project()
+        if shown:
             stem = os.path.splitext(os.path.basename(self.input_file))[0]
-            if shown != stem and not stem.startswith(shown) and not shown.startswith(stem):
-                notes.append(f"PLAXIS Output shows '{shown}', but Input has '{stem}' open: these results are not "
-                             f"those of the project in Input.")
-        if self.input_file and self.output_opened_at:
+            notes.append(f"PLAXIS Output shows '{shown}', but Input has '{stem}' open: these results are not "
+                         f"those of the project in Input.")
+        if shown:
+            pass  # another project: whether Input recalculated its own says nothing about these results
+        elif self.output_opened_at and self.input_calculated_at and \
+                self.input_calculated_at > self.output_opened_at + 2:
+            notes.append("Phases were calculated in Input after Output opened its results: Output still shows the "
+                         "earlier results. Save the project in Input, then open_results.")
+        elif self.input_file and self.output_opened_at:
             try:
                 saved = os.path.getmtime(self.input_file)
             except OSError:
                 saved = None
+            if self.input_saved_at and (saved is None or self.input_saved_at > saved):
+                saved = self.input_saved_at  # the save's own end time (the file time may lag or be the folder's)
             if saved and saved > self.output_opened_at + 2:
                 notes.append("The project was saved in Input after Output opened its results. If phases were "
                              "recalculated since, Output still shows the old results: open them again (open_results).")
@@ -366,7 +466,18 @@ class Hub:
         if view.get("kind") in ("open_results", "open_project") and view.get("state") == "done" and                 (program == "output" or view.get("kind") == "open_results") and job_id not in self._marked_jobs:
             # results were (re)opened in Output, also when the job was followed with job_status afterwards
             self._marked_jobs.add(job_id)
-            self.mark_output_opened()
+            self.mark_output_opened(view.get("finished_at"))
+        if program == "input" and view.get("state") == "done":
+            # keep the project file in Input current, for output_notice (a save as / open moves it)
+            result = view.get("result") or {}
+            if view.get("kind") == "save_project" and result.get("saved"):
+                self.input_file = str(result["saved"])
+                self.input_saved_at = max(self.input_saved_at or 0.0, view.get("finished_at") or time.time())
+            elif view.get("kind") == "open_project" and result.get("file"):
+                self.input_file = str(result["file"])
+            elif view.get("kind") == "calculate":
+                self.input_calculated_at = max(self.input_calculated_at or 0.0,
+                                               view.get("finished_at") or time.time())
         if view.get("state") not in _JOB_STATES_DONE and view.get("elapsed_seconds", 0) > 20 and self._diagnose:
             for side in PROGRAMS:  # a long job may be waiting on a dialog in either program
                 advice = self._diagnose(side, self.settings.program(side).port)

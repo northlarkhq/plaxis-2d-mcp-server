@@ -47,7 +47,7 @@ class Workspace:
 
     @property
     def writable_roots(self) -> list[Path]:
-        return [self.workdir, *sorted(self._project_folders)]
+        return [self.workdir, *sorted(p for p in self._project_folders if p != self.workdir)]
 
     def check_writable(self, path: Path) -> Path:
         path = Path(path).resolve()

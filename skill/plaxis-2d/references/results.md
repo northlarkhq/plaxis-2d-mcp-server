@@ -48,7 +48,7 @@
 ## Exports
 
 - `export_results` writes CSV under the working directory (`folder`, default `exports`; `prefix` names the files; `overwrite=true` replaces):
-  - `kind="structures"`: PLAXIS's structure tables per phase and structure, with `quantities` `"forces"` (N, Q, M with PLAXIS's envelopes) and/or `"displacements"` (ux, uy, utot); `combined=true` writes one file per quantity for all phases plus min/max per phase and the envelope over the phases.
+  - `kind="structures"`: PLAXIS's structure tables per phase and structure, with `quantities` `"forces"` (N, Q, M with PLAXIS's envelopes) and/or `"displacements"` (ux, uy, utot); `combined=true` writes one file per quantity for all phases (one row per node and phase); the min/max per phase and the envelope over the phases are in the reply (`per_phase`, `envelope`), not in the file.
   - `kind="anchors"`: X, Y and N of every anchor per phase.
   - `kind="table"`: any `result_types` of one group for `objects`, all phases in one file.
 - It runs as a job; follow `job_status`. Report `no_results` and inactive structures from the result.
@@ -65,7 +65,7 @@ Separately meshed models (e.g. different design cases, or after a toe extension)
 - Scripting cannot close plots or add a structure to an existing structure plot: tell the user which plot tabs you created, and reuse them.
 - `export_plot` sets phase, step, result type, plot type, scale, zoom, hidden/shown objects and frame for the picture and puts the plot back afterwards. Structure diagrams are scaled to the structures by default.
 - **Use a landscape size** (e.g. 1600 x 1000): PLAXIS fits zooms into a landscape window, and a portrait export shows far more than the zoom.
-- Several walls in one structure plot: export each with `hide=[other walls]` and `zoom={"object": wall}`. PLAXIS's max/min box ignores hidden objects, so take per-wall extremes from `shown_min_max` in the reply (or from the CSV), or turn the title box off with `frame={"title": false}`. For a clean picture use a one-wall structure plot.
+- Several walls in one structure plot: export each with `hide=[other walls]` and `zoom={"object": wall}`. PLAXIS's max/min box ignores hidden objects, so take per-wall extremes from `shown_min_max` in the reply (or from the CSV), or turn the title box off with `frame={"title": false}`. `frame` (title, legend, rulers, axes) changes the plot's own settings; without it the picture keeps what the plot already shows, which may be no title box. Turn the rulers on to see the extent shown after a zoom. For a clean picture use a one-wall structure plot.
 - `create_plot(kind="cross_section", start=[x1, y1], end=[x2, y2])` gives a cross-section through soil results.
 - Plots change the user's Output window; mention what you changed.
 

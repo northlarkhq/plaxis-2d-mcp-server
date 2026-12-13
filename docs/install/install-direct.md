@@ -126,6 +126,6 @@ With PLAXIS Input and Output open and **SERVER ACTIVE** (step 1), start a new ch
 | Claude says | Do this |
 |---|---|
 | PLAXIS not running / no server | Open PLAXIS; repeat step 1 until the title bar says **SERVER ACTIVE** |
-| Wrong password | Settings > Extensions > PLAXIS 2D > **Configure**: retype the password exactly as in PLAXIS |
-| Wrong port | Same ports in PLAXIS and in **Configure** (10000 Input, 10001 Output) |
-| No PLAXIS tools in the chat | Settings > Extensions > PLAXIS 2D: switch to **Enabled** |
+| Wrong password | **Plugins** (left sidebar) > **PLAXIS 2D** > **Settings**: retype the password exactly as in PLAXIS |
+| Wrong port | Same ports in PLAXIS and in **PLAXIS 2D > Settings** (10000 Input, 10001 Output) |
+| No PLAXIS tools in the chat | **Plugins** (left sidebar) > **PLAXIS 2D**: switch to **Enabled** |

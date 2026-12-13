@@ -25,6 +25,19 @@ def member(obj, name):
     return True, value
 
 
+def refresh(obj):
+    """Make plxscripting fetch the object's member list again. It reads the list once per object and keeps it, so
+    members that appear later (an anchor material's EA after MaterialType is set to Elastic) stay invisible."""
+
+    try:
+        if isinstance(getattr(obj, "__dict__", {}).get("_attr_cache"), dict):
+            obj.__dict__["_attr_cache"] = {}
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def get(obj, name, default=None):
     present, value = member(obj, name)
     return value if present else default
@@ -54,11 +67,16 @@ def name_of(obj):
 def enum_text(value):
     """The text of an enumerated value (e.g. "dry" for water conditions), or None."""
 
-    text = getattr(value, "strvalue", None)
-    try:
+    try:  # strvalue is a property that raises ValueError for a value missing from its table
+        text = value.strvalue
         text = text() if callable(text) else text
-    except Exception:
+    except AttributeError:
         return None
+    except Exception:  # an enumeration whose value has no name: show the number rather than fail the reply
+        try:
+            return "(enumeration value %s)" % value.value
+        except Exception:
+            return None
     return text if isinstance(text, str) else None
 
 
@@ -112,11 +130,11 @@ def parse_path(path):
     return tokens
 
 
-def resolve(root, path):
-    """The object at a dotted path below the PLAXIS global object."""
+def resolve(root, path, base=None):
+    """The object at a dotted path below the PLAXIS global object (or below `root`, named `base` in errors)."""
 
     current = root
-    walked = []
+    walked = [base] if base else []
     for token in parse_path(path):
         try:
             if isinstance(token, int):

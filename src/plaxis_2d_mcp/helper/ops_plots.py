@@ -79,7 +79,9 @@ def create_plot(s, args):
     s._reset_caches()
     created = [p for p in g.Plots if v.name_of(p) not in before]
     memory = s.state.setdefault("plot_objects", {})
+    kinds = s.state.setdefault("plot_kinds", {})
     for plot in created:
+        kinds[v.name_of(plot)] = kind
         if kind == "structure":
             memory[v.name_of(plot)] = [n for n, _ in objects]
     return {"kind": kind, "created": [summary(p) for p in created],
@@ -219,8 +221,10 @@ def export_plot(s, args):
         saved_type = None
     zoom = normalise_zoom(args.get("zoom"))
     applied, notes, hidden, zoomed = [], [], [], False
+    zoom_box = None
     out, not_restored = None, []
     memory = s.state.get("plot_objects", {}).get(plot_name)
+    rtype, group = None, None
     try:
         if args.get("phase") is not None:
             plot.Phase = target_of(g, args["phase"])
@@ -228,20 +232,31 @@ def export_plot(s, args):
         if args.get("step") is not None:
             plot.Step = target_of(g, args.get("phase") or v.name_of(plot_phase(plot)), args["step"])
             applied.append("step")
-        rtype, group = None, None
         if args.get("result_type"):
             rtype = result_type(g, args["result_type"])
             group = group_of_type(args["result_type"])
+            made_as = s.state.get("plot_kinds", {}).get(plot_name)
+            if group != "Soil" and memory is None and made_as is None and not args.get("convert_plot"):
+                # PLAXIS turns a model plot given a structure result into a structure plot for the rest of the
+                # Output process: soil results are refused on it from then on, even after reopening the project
+                raise HelperError("STRUCTURE_PLOT_NEEDED", (
+                    "%s is the model plot: a %s result would turn it into a structure plot for as long as PLAXIS "
+                    "Output runs, and it could no longer show soil results (closing and reopening the project does "
+                    "not undo it). Make a structure plot instead: create_plot(kind=\"structure\", objects=[the "
+                    "plates/anchors ...]) and export that one. Pass convert_plot=true only if soil plots are no "
+                    "longer needed in this Output session.") % (plot_name, group))
             try:
                 plot.ResultType = rtype
             except Exception as exc:
                 text = plaxis_text(exc)
                 hint = ""
                 if "requires" in text:
-                    hint = (" This plot takes only %s results: PLAXIS fixes a plot's kind of results when the plot "
-                            "is created, for the life of the Output process. For structure results make a "
-                            "structure plot (create_plot kind=\"structure\"); for soil results on a plot that "
-                            "became a structure view, close Output and open the results again from Input."
+                    hint = (" This plot takes only %s results: a plot keeps its kind of results for the life of the "
+                            "Output process (a model plot given a structure result becomes a structure plot, and "
+                            "plots made from it, such as cross sections, inherit that). For structure results make a "
+                            "structure plot (create_plot kind=\"structure\"). Soil results need a model plot: the "
+                            "PLAXIS Output program has to be closed (closing the project is not enough) - ask the "
+                            "user to close it - and then open_results again."
                             % ("structure" if "Structure" in text or "Plate" in text else "other"))
                 raise HelperError("PLOT_REFUSED", "PLAXIS refused result type %s: %s.%s"
                                   % (args["result_type"], text, hint))
@@ -265,14 +280,19 @@ def export_plot(s, args):
         if scale is not None:
             plot.ScaleFactor = float(scale)
             applied.append("scale_factor")
-        for key, on in (args.get("frame") or {}).items():
-            if key in DRAW:
-                setattr(plot, DRAW[key], bool(on))
+        frame = {k: bool(on) for k, on in (args.get("frame") or {}).items() if k in DRAW}
+        for key, on in frame.items():
+            setattr(plot, DRAW[key], on)
+        if frame:
+            applied.append("frame")
         for name in args.get("hide") or []:
             plot.hide(v.resolve(g, name))
             hidden.append(name)
         for name in args.get("show") or []:
             plot.show(v.resolve(g, name))
+        if not zoom and memory:  # a structure plot: show its structures, not the whole model around them
+            zoom = {"objects": list(memory)}
+            notes.append("Zoomed to the plot's structures (zoom=\"full\" shows the whole model).")
         if zoom:
             if rtype is not None or scale is not None or args.get("phase") is not None:
                 _render_now(plot)
@@ -284,13 +304,30 @@ def export_plot(s, args):
                 pass
             elif zoom.get("box"):
                 (x1, y1), (x2, y2) = zoom["box"]
+                zoom_box = [[float(x1), float(y1)], [float(x2), float(y2)]]
                 plot.zoom((float(x1), float(y1)), (float(x2), float(y2)))
                 summary(plot)
                 plot.zoom((float(x1), float(y1)), (float(x2), float(y2)))  # again, after any pending redraw
-            elif zoom.get("object"):
-                name, obj = objects_matching(g, zoom["object"])[0]
-                x0, x1, y0, y1 = _extent(g, name, obj, plot_phase(plot))
+            elif zoom.get("object") or zoom.get("objects"):
+                found = objects_matching(g, zoom["object"])[:1] if zoom.get("object") else \
+                    objects_matching(g, zoom["objects"])
+                extents = []
+                for name, obj in found:
+                    try:
+                        extents.append(_extent(g, name, obj, plot_phase(plot)))
+                    except HelperError as exc:
+                        if exc.code == "OUTPUT_STALE":
+                            raise
+                        continue  # inactive in this phase: no place to zoom to
+                    except ValueError:
+                        continue
+                if not extents:
+                    raise HelperError("NO_RESULTS", "No results to zoom to for %s in this phase." % ", ".join(
+                        n for n, _ in found))
+                x0, x1 = min(e[0] for e in extents), max(e[1] for e in extents)
+                y0, y1 = min(e[2] for e in extents), max(e[3] for e in extents)
                 margin = max(2.0, 0.1 * max(x1 - x0, y1 - y0))
+                zoom_box = [[x0 - margin, y0 - margin], [x1 + margin, y1 + margin]]
                 plot.zoom((x0 - margin, y0 - margin), (x1 + margin, y1 + margin))
                 summary(plot)
                 plot.zoom((x0 - margin, y0 - margin), (x1 + margin, y1 + margin))
@@ -306,6 +343,11 @@ def export_plot(s, args):
                                    "preview, cannot be exported).")
         out = {"path": path, "size_bytes": os.path.getsize(path) if os.path.isfile(path) else None,  # noqa
                "width": width, "height": height, "plot": summary(plot), "applied": applied}
+        if zoom_box:
+            out["zoom_requested"] = zoom_box
+            out["zoom_note"] = ("PLAXIS centres the picture on this area and shows at least all of it, often much more "
+                                "(it keeps the picture's proportions and adds its own margin). Turn the rulers on "
+                                "(frame={\"rulers\": true}) to see the extent actually shown.")
         if args.get("phase") is not None or args.get("step") is not None:
             notes.append("The plot now shows %s (it was on %s)." % (summary(plot).get("phase"), before.get("phase")))
         if notes:
@@ -313,9 +355,16 @@ def export_plot(s, args):
         if hidden:
             out["extremes_note"] = ("PLAXIS's max/min box ignores hidden objects; shown_min_max gives the values "
                                     "of the structures shown.")
-            if rtype is not None and memory:
+        if rtype is not None and group in STRUCTURE_GROUPS:
+            if memory:
+                plotted = objects_matching(g, memory)
+            elif isinstance(zoom, dict) and zoom.get("object"):
+                plotted = objects_matching(g, zoom["object"])
+            else:
+                plotted = []
+            if plotted:
                 shown = {}
-                for name, obj in objects_matching(g, memory):
+                for name, obj in plotted:
                     try:
                         values = [x for x in fetch(g, obj, plot_phase(plot), rtype) if isinstance(x, float)]
                         if values:

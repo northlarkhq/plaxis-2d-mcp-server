@@ -39,9 +39,9 @@ def test_result_types(output_session):
 def test_results_per_node_with_summary(output_session):
     out = output_session.handle("get_results", {"result_types": ["Plate.M", "Plate.Q2D"], "phase": "Phase_1",
                                                 "objects": ["Plate_1"], "limit": 2})
-    assert out["columns"] == ["object", "X", "Y", "M", "Q2D"] and out["row_count"] == 5
+    assert out["columns"] == ["object", "X", "Y", "M2D", "Q2D"] and out["row_count"] == 5
     assert out["rows"][0] == ["Plate_1", 0.0, 0.0, 30.0, 10.0] and out["next_offset"] == 2
-    assert out["summary"]["M"]["max"] == 150.0 and out["summary"]["M"]["max_at"] == [0.0, -10.0]
+    assert out["summary"]["M2D"]["max"] == 150.0 and out["summary"]["M2D"]["max_at"] == [0.0, -10.0]
     assert out["design_approach"] == "DA1C1"
 
 
@@ -182,6 +182,10 @@ def test_plots(output_session, tmp_path):
 def test_plot_refuses_other_results_with_advice(output_session, tmp_path):
     with pytest.raises(HelperError) as err:
         output_session.handle("export_plot", {"plot": "Plot_1", "result_type": "Plate.M2D",
+                                              "path": str(tmp_path / "x.png")})
+    assert err.value.code == "STRUCTURE_PLOT_NEEDED" and "create_plot" in err.value.message
+    with pytest.raises(HelperError) as err:  # allowed on request: PLAXIS's own refusal comes with advice
+        output_session.handle("export_plot", {"plot": "Plot_1", "result_type": "Plate.M2D", "convert_plot": True,
                                               "path": str(tmp_path / "x.png")})
     assert err.value.code == "PLOT_REFUSED" and "create_plot" in err.value.message
 

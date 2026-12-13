@@ -28,11 +28,39 @@ def project_info(s, args):
                 out["units"] = units
         from .ops_calc import model_state
         out.update(model_state(s.g))
+        extents = model_extents(s.g)
+        if extents:
+            out["extents"] = extents
     try:
         out["phase_count"] = len(list(s.g.Phases))
     except Exception:
         out["phase_count"] = None
+        out["phase_note"] = ("PLAXIS lists phases only in staged construction mode, and a project has none before "
+                             "its first mesh; the phase tools switch modes themselves.")
     return out
+
+
+def model_extents(g):
+    """The model's box {xmin, xmax, ymin, ymax}: the soil contour's, else the box around the soils (the soil
+    contour is readable only in soil mode; staged soil clusters take their box from their soil volume)."""
+
+    from .ops_inspect import bounding_box
+    # the soil itself first: the soil contour may reach above the ground (empty space over the soil layers)
+    boxes = [bounding_box(item) for name in ("SoilVolumes", "Soils") for item in list(v.get(g, name) or [])]
+    boxes = [b for b in boxes if b]
+    source = "soil"
+    if not boxes:
+        contour = v.get(g, "SoilContour")
+        boxes = [b for b in ([bounding_box(contour)] if contour is not None else []) if b]
+        source = "soil contour"
+        levels = _layer_levels(g)  # soil/structures mode: the soil's top and bottom from the borehole layers
+        if boxes and levels:
+            boxes = [dict(boxes[0], ymax=levels[1], ymin=levels[0])]
+            source = "soil layers (x from the soil contour)"
+    if not boxes:
+        return None
+    return {"xmin": min(b["xmin"] for b in boxes), "xmax": max(b["xmax"] for b in boxes),
+            "ymin": min(b["ymin"] for b in boxes), "ymax": max(b["ymax"] for b in boxes), "from": source}
 
 
 def open_project(s, args):
@@ -42,6 +70,13 @@ def open_project(s, args):
 
     def runner(server, g, job):
         job.current = {"opening": path}
+        if s.program == "output":
+            # Seen live (2024.2): a project opened while Output shows a structure plot gets a structure plot as
+            # its model plot (it refuses soil results); with the shown project closed first it gets a model plot
+            try:
+                server.close()
+            except Exception:
+                pass
         try:
             reply = server.open(path)
         except Exception as exc:
@@ -60,7 +95,21 @@ def new_project(s, args):
     except Exception as exc:
         raise from_plaxis(exc, "PLAXIS Input could not start a new project.")
     s.state.clear()
-    return {"new_project": True, "reply": v.plain(reply)}
+    out = {"new_project": True, "reply": v.plain(reply)}
+    extents = args.get("extents")
+    if extents is not None:
+        try:
+            xmin, ymin, xmax, ymax = (float(n) for n in extents)
+        except (TypeError, ValueError):
+            raise HelperError("INVALID_ARGUMENT", "extents is [xmin, ymin, xmax, ymax] in metres.")
+        if not (xmax > xmin and ymax > ymin):
+            raise HelperError("INVALID_ARGUMENT", "extents needs xmax > xmin and ymax > ymin.")
+        try:
+            s.g.SoilContour.initializerectangular(xmin, ymin, xmax, ymax)
+        except Exception as exc:
+            raise from_plaxis(exc, "The new project is open, but PLAXIS refused the model extents.")
+        out["extents"] = [xmin, ymin, xmax, ymax]
+    return out
 
 
 def close_project(s, args):
@@ -127,3 +176,17 @@ def register(s):
     s.register("close_project", close_project, WRITE)
     s.register("recover_project", recover_project, WRITE)
     s.register("save_project", save_project, WRITE)
+
+
+def _layer_levels(g):
+    """(lowest bottom, highest top) of the borehole soil layers' zones, or None."""
+
+    tops, bottoms = [], []
+    for layer in list(v.get(g, "Soillayers") or []):
+        for zone in list(v.get(layer, "Zones") or []):
+            top, bottom = v.plain(v.get(zone, "Top")), v.plain(v.get(zone, "Bottom"))
+            if isinstance(top, (int, float)) and not isinstance(top, bool):
+                tops.append(float(top))
+            if isinstance(bottom, (int, float)) and not isinstance(bottom, bool):
+                bottoms.append(float(bottom))
+    return (min(bottoms), max(tops)) if tops and bottoms else None

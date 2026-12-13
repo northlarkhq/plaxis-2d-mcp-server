@@ -101,6 +101,10 @@ def build_server(hub: Hub) -> FastMCP:
             if target == "output" and hub._output_title:
                 from .hub import output_view
                 out.update(output_view(hub._output_title(hub.settings.output.port)))
+                if "phase_shown" in out:
+                    out["phase_shown_note"] = ("The phase in Output's window title: the plot Output last brought "
+                                               "forward. Exports can change a plot's phase without changing the "
+                                               "title; list_plots gives each plot's phase.")
             return out
         return await _run(info)
 
@@ -121,9 +125,11 @@ def build_server(hub: Hub) -> FastMCP:
         return result
 
     @mcp.tool(annotations=DESTRUCTIVE)
-    async def new_project() -> dict:
-        """Start a new, empty project in PLAXIS Input. Unsaved changes to the open project are lost."""
-        return await _run(hub.call, "input", "new_project", {})
+    async def new_project(extents: list[float] | None = None) -> dict:
+        """Start a new, empty project in PLAXIS Input. Unsaved changes to the open project are lost.
+        `extents` [xmin, ymin, xmax, ymax] (m) sets the model's soil contour; the vertical extent is then set by
+        the soil layers (their top and bottom levels)."""
+        return await _run(hub.call, "input", "new_project", {"extents": extents} if extents is not None else {})
 
     @mcp.tool(annotations=WRITE)
     async def save_project(path: str | None = None, wait_seconds: float = 30) -> dict:
@@ -171,8 +177,9 @@ def build_server(hub: Hub) -> FastMCP:
                            compact: bool = False) -> dict:
         """Objects of one kind with their bounding box: point, line, polygon, borehole, soil_layer, soil, plate,
         geogrid, anchor, embedded_beam, interface, line_load, point_load, flow_bc, line_displacement,
-        water_level, water_conditions. With `phase`, also their staged values there (Active, Material,
-        Conditions...; flow_bc: Behaviour, Distribution and the values those use, e.g. h_start/h_end with the
+        line_contraction (tunnel lining contraction, staged C in %), water_level, water_conditions (with
+        Pref/Pinc/RefPos where Conditions is User-defined, e.g. grout pressure). Tunnels: list_tunnels. With
+        `phase`, also their staged values there (Active, Material, Conditions...; flow_bc: Behaviour, Distribution and the values those use, e.g. h_start/h_end with the
         segment's start and end points). x_range/y_range [min, max] keep objects inside (or crossing) a window.
         Paged."""
         return await _run(hub.call, target, "list_objects",
@@ -237,6 +244,28 @@ def build_server(hub: Hub) -> FastMCP:
                                 material_type=material_type, name=name, material=material, properties=properties))
 
     @mcp.tool(annotations=WRITE)
+    async def create_tunnel(center: list[float], radius: float | None = None, shape: str = "circular",
+                            lining: list[Literal["plate", "positive_interface", "negative_interface",
+                                                 "contraction"]] | None = None,
+                            material: str | None = None, name: str | None = None,
+                            cross_section: dict[str, Any] | None = None) -> dict:
+        """Create a tunnel centred at `center` [x, y] (circular: `radius` in m) with its lining on every
+        segment: by default plate, positive and negative interfaces and a contraction (pass `lining` to choose;
+        `material` = the lining plate's material). Generates it and answers the model features (Plate_n,
+        PositiveInterface_n, NegativeInterface_n, LineContraction_n), centre, box and radius. Other shapes:
+        `shape` and `cross_section` properties of PLAXIS's tunnel cross-section (check with list_tunnels)."""
+        return await _run(hub.call, "input", "create_tunnel",
+                          _args(center=center, radius=radius, shape=shape, lining=lining, material=material,
+                                name=name, cross_section=cross_section))
+
+    @mcp.tool(annotations=READ)
+    async def list_tunnels() -> dict:
+        """The model's tunnels: centre, size, shape, radius, the lining features on each segment and the model
+        features (Plate_n, LineContraction_n ...) of the lining. Switches PLAXIS Input to structures mode
+        (tunnels are listed only there); other tools switch back as needed."""
+        return await _run(hub.call, "input", "list_tunnels", {})
+
+    @mcp.tool(annotations=WRITE)
     async def create_phase(reference_phase: str | None = None, position: Literal["after", "before"] = "after",
                            identification: str | None = None) -> dict:
         """Add a phase starting from reference_phase (default: the last one), or insert one before it (the
@@ -263,8 +292,11 @@ def build_server(hub: Hub) -> FastMCP:
                            objects: list[str] | None = None, dry_run: bool = False, fill_inherited: bool = False,
                            wait_seconds: float = 30) -> dict:
         """Make phases match another phase's staging: Active, materials, water conditions, flow boundaries,
-        loads, anchors' prestress... (kinds: soil, water_conditions, flow_bc, interface, line_load,
-        point_load, line_displacement, plate, anchor, embedded_beam, geogrid; default all). Flow boundaries
+        loads, anchors' prestress... (kinds: soil, global_water, flow_model_bc, deformation_bc,
+        water_conditions, flow_bc, interface, line_load, point_load, line_displacement, plate,
+        line_contraction, anchor,
+        embedded_beam, geogrid; default all). global_water is the phase's global water level,
+        flow_model_bc / deformation_bc the model boundaries (GroundwaterFlow / Deformations BoundaryXMin...). Flow boundaries
         and line loads include their Distribution and start/end values. objects limits it to some objects.
         dry_run lists what would change. Every write is read back. Runs as a job."""
         return _job_outcome(await _run(hub.run_job, "input", "copy_staging",
@@ -323,7 +355,10 @@ def build_server(hub: Hub) -> FastMCP:
         calculation results does. Output starts with its scripting server on when it is not running; the
         output side is then connected. Save first: Output reads the saved results."""
         def run() -> dict:
+            closed = hub.close_output_project()  # a fresh model plot for the project (see Hub.close_output_project)
             view = hub.run_job("input", "open_results", _args(phases=[phase] if phase else None), wait_seconds)
+            if closed:
+                view["output_project_closed_first"] = True
             if view.get("state") == "done":
                 result = view.get("result") or {}
                 expect = None
@@ -347,20 +382,98 @@ def build_server(hub: Hub) -> FastMCP:
                           objects: list[str] | None = None, step: str | int | None = None,
                           location: Literal["node", "stresspoint", "element", "materialpoint"] = "node",
                           at: list[Any] | None = None, along: list[list[float]] | None = None, points: int = 21,
-                          offset: int = 0, limit: int = 300, summary_only: bool = False) -> dict:
+                          offset: int = 0, limit: int = 300, summary_only: bool = False,
+                          relative_to: str | None = None) -> dict:
         """Results from PLAXIS Output, one result group per call (e.g. ["Plate.Nx2D", "Plate.Q2D", "Plate.M2D"]).
         - one phase: values per node (with X, Y) of objects ("Plate_1", "NodeToNodeAnchor_*") or of all of
           that kind, with min/max (and where) in `summary`; paged rows; summary_only skips the rows.
         - several phases: min/max per phase and the envelope over them (with the phase of each extreme).
         - at [x, y] (or a list of points), or along [[x1, y1], [x2, y2]] with `points`: values at points
-          (soil results; null where there is no soil).
+          (soil results; null where there is no soil). Along a line each phase also gets `integral` (trapezoidal,
+          e.g. the settlement trough area in m3/m for Soil.Uy); relative_to="<phase>" gives values minus that
+          phase's, relative_to="previous" each phase minus its own previous phase (the trough increment of each
+          tunnel; a phase that resets displacements to zero is given as it is, its values being its own increment).
+          An explicit relative_to across a phase that resets displacements mixes two zero points. `ends` gives
+          the values at both ends of the line; `edge_warning` says when that offset is a noticeable share of the
+          integral.
         Output names whole structures (Input's Plate_1_1... are Plate_1): list_structures shows them.
         step: "last", a step number or name (only stored steps have results). Phases without results are refused
         rather than read as zeros."""
-        return await _run(hub.call, "output", "get_results",
-                          _args(result_types=result_types, phase=phase, phases=phases, objects=objects, step=step,
-                                location=location, at=at, along=along, points=points, offset=offset, limit=limit,
-                                summary_only=summary_only or None))
+        common = dict(result_types=result_types, objects=objects, step=step, location=location, at=at,
+                      along=along, points=points, offset=offset, limit=limit, summary_only=summary_only or None)
+        wanted = phases or ([phase] if phase else [])
+
+        def tree() -> tuple[dict, dict]:
+            """Input's phase tree {phase: previous} and reset flags {phase: bool}: Output's phases know neither."""
+            listing = hub.call("input", "list_phases", {})
+            previous = {row.get("name"): row.get("previous_phase") for row in listing.get("phases", [])}
+            names = [n for n in previous if n]
+            resets = hub.call("input", "read_values", {"paths": names,
+                                                       "properties": ["Deform.ResetDisplacementsToZero"]})
+            reset = {row.get("path"): (row.get("values") or {}).get("Deform.ResetDisplacementsToZero") is True
+                     for row in resets.get("rows", [])}
+            return previous, reset
+
+        if relative_to != "previous":
+            def explicit() -> dict:
+                result = hub.call("output", "get_results",
+                                  _args(phase=phase, phases=phases, relative_to=relative_to, **common))
+                if not relative_to or hub.output_shows_other_project():
+                    return result
+                try:
+                    previous, reset = tree()
+                except Exception:
+                    return result  # Input not reachable: the tool description's caution stands
+                crossing, unrelated = [], []
+                for name in wanted:
+                    current, path = name, []
+                    while current and current != relative_to:
+                        path.append(current)
+                        current = previous.get(current)
+                    if current != relative_to:
+                        unrelated.append(name)
+                    elif any(reset.get(p) for p in path):
+                        crossing.append(f"between {relative_to} and {name}, "
+                                        f"{', '.join(p for p in path if reset.get(p))} resets displacements to zero")
+                warnings = []
+                if crossing:
+                    warnings.append("The difference mixes two zero points: " + "; ".join(crossing) +
+                                    ". Use relative_to=\"previous\" or a phase after the reset.")
+                if unrelated:
+                    warnings.append(f"{relative_to} is not before {', '.join(unrelated)} in the phase tree, so the "
+                                    f"difference is not an increment of that phase. Use one of its earlier phases "
+                                    f"(or relative_to=\"previous\").")
+                if warnings and isinstance(result, dict):
+                    result["relative_warning"] = " ".join(warnings)
+                return result
+            return await _run(explicit)
+
+        def per_phase() -> dict:
+            shown = hub.output_shows_other_project()
+            if shown:
+                raise ToolError(f"PROJECT_MISMATCH: Output shows '{shown}', but relative_to=\"previous\" takes the "
+                                f"phase tree from the project open in Input, which is another one. Open the same "
+                                f"project in both, or give relative_to=<phase>.")
+            previous, reset = tree()
+            tables = []
+            for name in wanted:
+                if reset.get(name):
+                    # its displacements already count from zero at its start: they are its own increment
+                    table = hub.call("output", "get_results", _args(phase=name, **common))
+                    table["relative_to"] = None
+                    table["relative_note"] = (f"{name} resets displacements to zero: its values are already its own "
+                                              f"increment (nothing subtracted).")
+                    tables.append(table)
+                    continue
+                if not previous.get(name):
+                    raise ToolError(f"NOT_FOUND: Input has no previous phase for {name!r} (relative_to=\"previous\" "
+                                    f"reads the phase tree from the project open in Input; give relative_to=<phase>).")
+                tables.append(hub.call("output", "get_results",
+                                       _args(phase=name, relative_to=previous[name], **common)))
+            if len(tables) == 1:
+                return tables[0]
+            return {"phases": tables, "relative_to": "previous (each phase's previous phase, from Input)"}
+        return await _run(per_phase)
 
     @mcp.tool(annotations=READ)
     async def list_steps(phase: str | None = None, phases: list[str] | Literal["all"] | None = None,
@@ -428,14 +541,16 @@ def build_server(hub: Hub) -> FastMCP:
                           scale_factor: float | None = None, zoom: Any = None, hide: list[str] | None = None,
                           show: list[str] | None = None, frame: dict[str, bool] | None = None, width: int = 1600,
                           height: int = 1000, path: str | None = None, overwrite: bool = False,
-                          return_image: bool = True) -> list:
+                          return_image: bool = True, convert_plot: bool = False) -> list:
         """Export an Output plot as PNG (into the working directory's exports folder unless path is given) and
         show it. Optionally set phase, step, result_type (e.g. "Soil.Utot", "Plate.M2D"), plot_type,
         scale_factor (structure diagrams are scaled to the structures by default), zoom ("full",
         {"box": [[x1, y1], [x2, y2]]}, {"object": "Plate_1"}, {"point": [x, y]}), hide/show objects, frame
         {"legend", "title", "rulers", "axes", "frame", "logo": bool}. The plot is put back afterwards.
-        A plot keeps the kind of results it was created with: use create_plot kind="structure" for wall
-        diagrams. Use a landscape size: PLAXIS fits zooms into a landscape window."""
+        A plot keeps the kind of results it was created with: use create_plot kind="structure" for wall or
+        lining diagrams. A structure result_type on the model plot (Plot_1) is refused, because PLAXIS would turn
+        it into a structure plot for as long as Output runs (no soil results any more); convert_plot=true allows
+        it anyway. Use a landscape size: PLAXIS fits zooms into a landscape window."""
         import json as _json
         import time as _time
         from mcp.server.fastmcp import Image
@@ -449,7 +564,7 @@ def build_server(hub: Hub) -> FastMCP:
         result = await _run(hub.call, "output", "export_plot",
                             _args(plot=plot, phase=phase, step=step, result_type=result_type, plot_type=plot_type,
                                   scale_factor=scale_factor, zoom=zoom, hide=hide, show=show, frame=frame,
-                                  width=width, height=height, path=str(target)), 55)
+                                  width=width, height=height, path=str(target), convert_plot=convert_plot), 55)
         content: list = []
         if return_image and target.is_file():
             content.append(Image(path=target))
@@ -461,10 +576,11 @@ def build_server(hub: Hub) -> FastMCP:
     @mcp.tool(annotations=READ)
     async def check_model(check: Literal["phase_chain", "design_approach"],
                           phases: list[str] | Literal["all"] = "all", kinds: list[str] | None = None,
-                          max_differences: int = 10, wait_seconds: float = 30) -> dict:
+                          max_differences: int = 25, wait_seconds: float = 30) -> dict:
         """Checks of the Input model.
         - phase_chain: each phase's staging against its previous phase (values that apply, own or inherited):
-          what changes per phase, by kind, and phases that look staged from the wrong parent. Water values are
+          what changes per phase, by kind (the global water level and model boundaries included), and phases
+          that look staged from the wrong parent; max_differences listed per phase. Water values are
           skipped for phases that take pore pressures from the previous phase. Runs as a job (slow on big
           models: roughly 10-20 ms per value and phase; e.g. 5 phases x 1,800 values took 100 s).
         - design_approach: partial factors of each design approach, which phases use one, whether factors

@@ -21,7 +21,8 @@ COLLECTIONS = {
     "point_load": ("PointLoads",),
     "flow_bc": ("GroundwaterFlowBCs",),
     "line_displacement": ("LineDisplacements",),
-    "water_level": ("WaterLevels", "UserWaterLevels", "BoreholeWaterLevels"),
+    "line_contraction": ("LineContractions",),
+    "water_level": ("UserWaterLevels", "BoreholeWaterLevels"),  # WaterLevels holds only these two groups
 }
 STAGED_HINT = ("Active", "Material", "Conditions", "Behaviour", "Href", "LoadFactorLabel")
 _PHASE_STATUS = {0: "not calculated", 1: "calculated", 2: "failed"}
@@ -80,6 +81,18 @@ def bounding_box(obj):
         if len(numbers) >= 4:
             return {"xmin": numbers[0], "ymin": numbers[1], "xmax": numbers[-2], "ymax": numbers[-1]}
         return None
+    parts = getattr(box, "value", None) if not isinstance(box, (list, tuple)) else box
+    if isinstance(parts, (list, tuple)):
+        # a name standing for several objects (a tunnel in staged construction: its cut polycurves) reads a list
+        boxes = [b for b in (_one_box(part) for part in parts) if b]
+        if not boxes:
+            return None
+        return {"xmin": min(b["xmin"] for b in boxes), "xmax": max(b["xmax"] for b in boxes),
+                "ymin": min(b["ymin"] for b in boxes), "ymax": max(b["ymax"] for b in boxes)}
+    return _one_box(box)
+
+
+def _one_box(box):
     out = {}
     for key, name in (("xmin", "xMin"), ("xmax", "xMax"), ("ymin", "yMin"), ("ymax", "yMax")):
         value = v.get(box, name)
@@ -218,11 +231,22 @@ def read_values(s, args):
             try:
                 if phases:
                     values[prop] = [v.staged_value(obj, prop, ph) for ph in phases]
+                    if any(isinstance(x, list) for x in values[prop]):
+                        # a feature's own name reads one value per staged piece: label them
+                        from .ops_edit import _pieces
+                        pieces = _pieces(s.g, obj)
+                        if pieces:
+                            values[prop] = {v.name_of(p): [v.staged_value(p, prop, ph) for ph in phases]
+                                            for p in pieces}
                 else:
-                    target = v.resolve(obj, prop)
+                    target = v.resolve(obj, prop, base=path)
                     values[prop] = v.plain(target)
             except HelperError as exc:
                 values[prop] = {"error": exc.message}
+        if phases:
+            unused = _not_used(obj, properties, phases)
+            if unused:
+                row["not_used"] = unused
         row["values"] = values
         rows.append(row)
     out = {"properties": properties, "rows": rows}
@@ -230,6 +254,26 @@ def read_values(s, args):
         out["phases"] = [v.name_of(p) for p in phases]
         out["note"] = ("A null staged value is not set in that phase: PLAXIS uses the value of the phase's "
                        "PreviousPhase.")
+    return out
+
+
+def _not_used(obj, properties, phases):
+    """{phase: [properties]} that the object's Behaviour/Conditions/Distribution in that phase does not use (e.g.
+    Pref of water conditions on Global level): PLAXIS keeps old values in them."""
+
+    from . import staging
+    kind = staging.kind_of(obj)
+    if kind is None:
+        return {}
+    out = {}
+    for phase in phases:
+        try:
+            mode = staging.mode_at(kind, obj, phase)
+        except HelperError:
+            continue
+        names = [p for p in properties if not staging.governs(kind, p) and not staging.used(kind, p, mode)]
+        if names:
+            out[v.name_of(phase)] = names
     return out
 
 
@@ -242,12 +286,22 @@ def list_objects(s, args):
     compact = bool(args.get("compact"))
     rows, parents = [], {}
     windowed = bool(x_range or y_range)
+
+    def box_of(item):
+        if kind == "water_conditions":  # no geometry of their own: the soil cluster they belong to
+            name = v.name_of(item) or ""
+            try:
+                return bounding_box(getattr(s.g, "Soil_" + name[len("WaterConditions_"):]))
+            except Exception:
+                return None
+        return bounding_box(item)
+
     for collection, index, item in objects_of(s.g, kind):
-        box = bounding_box(item) if windowed else None  # without a window, boxes only for the page shown
+        box = box_of(item) if windowed else None  # without a window, boxes only for the page shown
         if windowed and not _within(box, x_range, y_range, mode):
             continue
         rows.append((collection, index, item, box))
-    page = [(c, i, item, box if (windowed or compact) else bounding_box(item))
+    page = [(c, i, item, box if (windowed or compact) else box_of(item))
             for c, i, item, box in rows[offset: offset + limit]]
     objects = []
     for collection, index, item, box in page:
@@ -276,6 +330,12 @@ def list_objects(s, args):
         if kind == "flow_bc":
             out["flow_note"] = ("start/end give the segment's start and end points: h_start applies at start, "
                                 "h_end at end (Distribution \"Start/end values\").")
+    if kind == "flow_bc":
+        out["flow_bc_note"] = ("PLAXIS makes a flow boundary (GWFlowBaseBC_n) on every geometry line segment, inside "
+                               "the model too; they do nothing until made active in a phase (activating a line "
+                               "activates the one on it, as seepage). The model's outer boundaries are set "
+                               "separately (GroundwaterFlow BoundaryXMin/XMax/YMin/YMax per phase); an active flow "
+                               "boundary on an outer line takes precedence there.")
     if not rows:
         out["note"] = ("None found. Some collections exist only in certain modes (e.g. boreholes in soil mode) "
                        "or once the model has such an object.")

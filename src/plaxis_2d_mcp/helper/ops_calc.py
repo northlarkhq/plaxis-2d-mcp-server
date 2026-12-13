@@ -316,6 +316,8 @@ def generate_mesh(s, args):
         state = mesh_state(g)
         if state:
             out["mesh"] = state
+            out["note"] = ("PLAXIS's reply counts the soil elements; mesh.elements (MeshStatus) also counts the "
+                           "line elements of plates, interfaces and anchors.")
         return out
 
     return s.start_job("generate_mesh", {"element_size_factor": size, "enhanced_refinement": enhanced}, runner)
@@ -471,16 +473,33 @@ def open_results(s, args):
             raise HelperError("NOT_CALCULATED", "%s has no results (%s)."
                               % (phase_name, STATUS.get(v.get(phase, "CalculationResult"), "?")))
         job.current = {"opening": phase_name}
-        try:
-            reply = g.view(phase)
-        except Exception as exc:
-            if "timed out" in str(exc).lower() or "timeout" in exc.__class__.__name__.lower():
-                raise HelperError("VIEW_TIMEOUT", "PLAXIS Input did not finish opening the results within %d s. A "
-                                                  "dialog may be open in PLAXIS Input or Output (status shows it). "
-                                                  "PLAXIS may still be busy with it." % VIEW_TIMEOUT)
-            raise from_plaxis(exc, "PLAXIS could not open %s in Output." % phase_name)
+        note = None
+        for attempt in (1, 2):
+            try:
+                reply = g.view(phase)
+                break
+            except Exception as exc:
+                timed_out = "timed out" in str(exc).lower() or "timeout" in exc.__class__.__name__.lower()
+                if not timed_out:
+                    raise from_plaxis(exc, "PLAXIS could not open %s in Output." % phase_name)
+                if attempt == 2:
+                    raise HelperError("VIEW_TIMEOUT", "PLAXIS Input did not finish opening the results, twice %d s. "
+                                                      "A dialog may be open in PLAXIS Input or Output (status shows "
+                                                      "it)." % VIEW_TIMEOUT)
+                # A freshly started Output can miss the first view (its scripting server comes up late); a
+                # second view then opens the results in the running Output within seconds.
+                job.current = {"opening": phase_name, "retry": "the first attempt timed out"}
+                note = "The first attempt timed out while PLAXIS Output started; the second one opened the results."
         out = {"phase": phase_name, "reply": v.plain(reply),
                "identification": v.plain(v.get(phase, "Identification"))}
+        if note:
+            out["note"] = note
+        pending = [v.name_of(p) for p in list(g.Phases) if v.get(p, "ShouldCalculate") is True]
+        if pending:
+            out["marked_for_calculation"] = pending
+            out["results_note"] = ("These phases are marked for calculation (changed since they were calculated, or "
+                                   "never calculated): Output shows their earlier results, if any. Calculate and "
+                                   "save, then open the results again.")
         project = project_file(g)
         if project:
             out["project"] = os.path.splitext(os.path.basename(project))[0]

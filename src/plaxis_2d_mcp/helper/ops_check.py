@@ -12,7 +12,7 @@ from .ops_inspect import find_phase
 
 LINKS_KEY = "plaxis_2d_mcp_material_links"
 OLDER_LINKS_KEYS = ("plaxis_mcp_material_links",)  # links recorded by earlier tools are shown too
-WATER_KINDS = ("water_conditions", "flow_bc")
+WATER_KINDS = staging.WATER_KINDS
 
 
 def _require_input(s):
@@ -22,16 +22,37 @@ def _require_input(s):
 
 # -- phase chain -----------------------------------------------------------------------------------------
 
+def _tree_order(phases, parent_of):
+    """{phase name: position} in depth-first order of the phase tree (each phase right after its parent's line),
+    children in list order."""
+
+    names = [v.name_of(p) for p in phases]
+    children = {}
+    for name in names:
+        children.setdefault(parent_of.get(name), []).append(name)
+    order, stack = [], [n for n in reversed(children.get(None, []))]
+    while stack:
+        name = stack.pop()
+        if name in order:
+            continue
+        order.append(name)
+        stack.extend(reversed(children.get(name, [])))
+    order += [n for n in names if n not in order]
+    return dict((n, i) for i, n in enumerate(order))
+
+
 def _phase_chain(s, args):
     names = args.get("phases") or "all"
     chosen = staging.selection(args.get("kinds"))
-    shown = int(args.get("max_differences") or 10)
+    shown = int(args.get("max_differences") or 25)
 
     def runner(server, g, job):
         phases = list(g.Phases)
         audited = phases[1:] if names == "all" else [find_phase(g, n) for n in names]
         by_name = dict((v.name_of(p), p) for p in phases)
         parent_of = dict((v.name_of(p), v.name_of(v.get(p, "PreviousPhase"))) for p in phases)
+        tree = _tree_order(phases, parent_of)
+        audited = sorted(audited, key=lambda p: tree.get(v.name_of(p), 1e9))
         cells = []  # (kind, item, prop)
         governed_by = {}  # cell index -> {governing property: its cell index} (same object)
         for kind, collections, props in chosen:
@@ -141,9 +162,21 @@ def _phase_chain(s, args):
             for i in found:
                 by_kind[cells[i][0]] = by_kind.get(cells[i][0], 0) + 1
             row["differences_by_kind"] = by_kind
+            try:  # calculation settings that differ from the parent (e.g. PorePresCalcType, Deform.ResetDisplacementsToZero)
+                from .ops_edit import settings_differences
+                changed = settings_differences(by_name[parent], phase,
+                                               skip=("Identification", "Name", "Number", "PreviousPhase",
+                                                     "CalculationResult", "ShouldCalculate", "LogInfo"))
+                if changed:
+                    row["settings_changed"] = [{"setting": c["setting"], "previous": c[parent], "value": c[name]}
+                                               for c in changed]
+            except Exception:
+                pass
             row["differences"] = [{"kind": cells[i][0], "object": v.name_of(cells[i][1]), "property": cells[i][2],
                                    "previous": effective[parent][i], "value": effective[name][i]}
                                   for i in found[:shown]]
+            if len(found) > shown:
+                row["differences_shown"] = "%d of %d (max_differences)" % (shown, len(found))
             # a parent that looks wrong: another phase read here is much closer (water and flow values left out:
             # they differ for reasons of their own, e.g. pressures taken from the previous phase)
             dry = len(diffs(parent, name, True))
@@ -231,6 +264,8 @@ def _design_approach(s, args):
     project = v.plain(v.get(v.get(g, "Project"), "Filename")) or ""
     approaches = list(v.get(g, "DesignApproaches") or [])
     phases = list(g.Phases)
+    tree = _tree_order(phases, dict((v.name_of(p), v.name_of(v.get(p, "PreviousPhase"))) for p in phases))
+    phases = phases[:1] + sorted(phases[1:], key=lambda p: tree.get(v.name_of(p), 1e9))  # in chain order
     used = {}
     without = []
     for phase in phases[1:]:
