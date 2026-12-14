@@ -1,8 +1,25 @@
 """Reading the model: phases, materials, objects, any property, at any phase."""
 
+import re
+
 from .errors import HelperError
 from .session import READ
 from . import values as v
+
+# PLAXIS's default geometry names (Line_3, Polygon_2, Point_7) carry one number; their staged pieces a second one
+# (Line_3_1). A user-named line (Exc_OE) gets pieces Exc_OE_1.
+_DEFAULT_GEOMETRY = re.compile(r"^(Line|Polygon|Point|Soil|BoundaryLine)_\d+$")
+_PIECE_NAME = re.compile(r"^(.+?)_(\d+)$")
+
+
+def piece_base(name):
+    """The geometry name a staged-construction piece name belongs to (Line_3_1 -> Line_3, Exc_OE_1 -> Exc_OE), or
+    None for a name that is not a piece's."""
+
+    if not name or _DEFAULT_GEOMETRY.match(name):
+        return None
+    match = _PIECE_NAME.match(name)
+    return match.group(1) if match else None
 
 # kind -> PLAXIS collections holding it (anchors and embedded beams come in two collections each)
 COLLECTIONS = {
@@ -38,17 +55,32 @@ def _items(g, collections):
             yield collection, index, item
 
 
-def water_conditions(g):
-    """Water conditions are not a collection: each soil cluster Soil_a_b has WaterConditions_a_b."""
+def soil_water(g):
+    """(index, soil cluster, its water conditions) for every cluster. Water conditions are not a collection: each
+    cluster holds its own (soil.WaterConditions). Their names usually follow the cluster's (Soil_a_b ->
+    WaterConditions_a_b) but not always: a polygon merged into a layer gives Soil_2_Soil_8_1 with
+    WaterConditions_2_WaterConditions_8_1, so the name is only a fallback."""
 
     for index, soil in enumerate(list(v.get(g, "Soils") or [])):
-        name = v.name_of(soil) or ""
-        if not name.startswith("Soil_"):
-            continue
+        water = None
         try:
-            yield "Soils->WaterConditions", index, getattr(g, "WaterConditions_" + name[len("Soil_"):])
+            water = soil.WaterConditions
         except Exception:
-            continue
+            water = None
+        if water is None:
+            name = v.name_of(soil) or ""
+            if name.startswith("Soil_"):
+                try:
+                    water = getattr(g, "WaterConditions_" + name[len("Soil_"):])
+                except Exception:
+                    water = None
+        if water is not None:
+            yield index, soil, water
+
+
+def water_conditions(g):
+    for index, _soil, water in soil_water(g):
+        yield "Soils->WaterConditions", index, water
 
 
 def objects_of(g, kind):
@@ -271,7 +303,8 @@ def _not_used(obj, properties, phases):
             mode = staging.mode_at(kind, obj, phase)
         except HelperError:
             continue
-        names = [p for p in properties if not staging.governs(kind, p) and not staging.used(kind, p, mode)]
+        names = [p for p in properties if not staging.governs(kind, p) and not staging.used(kind, p, mode)
+                 and v.member(obj, p)[0]]
         if names:
             out[v.name_of(phase)] = names
     return out
@@ -287,11 +320,13 @@ def list_objects(s, args):
     rows, parents = [], {}
     windowed = bool(x_range or y_range)
 
+    owners = {v.name_of(water): soil for _, soil, water in soil_water(s.g)} if kind == "water_conditions" else {}
+
     def box_of(item):
         if kind == "water_conditions":  # no geometry of their own: the soil cluster they belong to
-            name = v.name_of(item) or ""
+            soil = owners.get(v.name_of(item))
             try:
-                return bounding_box(getattr(s.g, "Soil_" + name[len("WaterConditions_"):]))
+                return bounding_box(soil) if soil is not None else None
             except Exception:
                 return None
         return bounding_box(item)
@@ -306,6 +341,8 @@ def list_objects(s, args):
     objects = []
     for collection, index, item, box in page:
         entry = {"name": v.name_of(item)}
+        if kind == "water_conditions" and owners.get(entry["name"]) is not None:
+            entry["soil"] = v.name_of(owners[entry["name"]])  # the cluster it belongs to (names need not match)
         if not compact:
             entry["collection"] = collection
             ident = v.plain(v.get(item, "Identification"))
@@ -325,11 +362,20 @@ def list_objects(s, args):
            "next_offset": offset + len(objects) if more else None}
     if phase is not None:
         out["phase"] = v.name_of(phase)
-        out["note"] = ("Staged values set in this phase; null = not set here, PLAXIS uses the PreviousPhase's value. "
-                       "Values the object's Behaviour or Distribution does not use are left out.")
+        out["note"] = ("Staged values set in this phase; null = not set here, PLAXIS uses the PreviousPhase's value "
+                       "(calculated phases usually hold explicit values, so nulls are rare there). Values the "
+                       "object's Behaviour or Distribution does not use are left out.")
+        if kind == "water_conditions":
+            out["water_note"] = ("Active here is the water conditions' own Active, not the soil cluster's: an active "
+                                 "backfill cluster can have an inactive Dry water condition. Use "
+                                 "list_objects(kind=\"soil\", phase=...) for the clusters' Active.")
         if kind == "flow_bc":
             out["flow_note"] = ("start/end give the segment's start and end points: h_start applies at start, "
                                 "h_end at end (Distribution \"Start/end values\").")
+    if kind in ("line", "polygon") and any(piece_base(o["name"]) for o in objects):
+        out["pieces_note"] = ("Names ending in _1, _2 ... (e.g. Line_3_1) are the pieces PLAXIS makes in mesh and "
+                              "staged construction modes. Geometry commands (move, delete ...) need the geometry "
+                              "names: set_mode(\"structures\") and list again.")
     if kind == "flow_bc":
         out["flow_bc_note"] = ("PLAXIS makes a flow boundary (GWFlowBaseBC_n) on every geometry line segment, inside "
                                "the model too; they do nothing until made active in a phase (activating a line "

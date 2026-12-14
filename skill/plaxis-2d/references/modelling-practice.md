@@ -53,7 +53,7 @@ General good practice for building and reviewing models, with emphasis on deep e
 
 ## Mesh
 
-- `generate_mesh(element_size_factor, enhanced_refinement)`: the value is PLAXIS's mesh coarseness argument (smaller is finer; PLAXIS's "medium" is 0.06). To remesh like before, read the current mesh settings (`project_info` shows the mesh state) and pass the same value.
+- `generate_mesh(element_size_factor, enhanced_refinement)`: the value is PLAXIS's mesh coarseness argument (smaller is finer; PLAXIS's "medium" is 0.06). To remesh like before, pass the same value: PLAXIS has no readable mesh setting, but `project_info` gives `last_mesh` (the last mesh command in the saved project's command log, e.g. `element_size_factor` 0.06 with `enhanced_refinement` true). Always pass the factor: `generate_mesh` without one keeps the project's current mesh settings, which are not readable. If `last_mesh` is missing (the project was not saved after meshing), ask the user for the factor.
 - Refine around walls, toes, anchors and excavation corners; check that results do not change materially with a finer mesh for critical cases.
 - Every geometry change needs a new mesh before calculating, and changes object names: re-find clusters by geometry after meshing.
 - Separately meshed models (e.g. two design cases) have different node positions along the wall; this matters when combining results row by row (see `results.md`).

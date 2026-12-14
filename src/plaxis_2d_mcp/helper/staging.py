@@ -39,7 +39,7 @@ WATER_KINDS = ("water_conditions", "flow_bc", "global_water", "flow_model_bc")
 PORE_PRESSURES_FROM_PREVIOUS = 1  # Phase.PorePresCalcType: the phase takes the previous phase's pore pressures
 NOT_USED = "(not used)"  # shown for a value the object's Behaviour or Distribution does not use in that phase
 # the properties that decide which other values of an object are used
-GOVERNING = {"flow_bc": ("Behaviour", "Distribution"), "line_load": ("Distribution",), "anchor": ("AdjustPrestress",), "water_conditions": ("Conditions",),
+GOVERNING = {"flow_bc": ("Active", "Behaviour", "Distribution"), "line_load": ("Distribution",), "anchor": ("AdjustPrestress",), "water_conditions": ("Conditions",),
              "line_displacement": ("Distribution",)}
 
 
@@ -95,6 +95,8 @@ def used(kind, prop, mode):
     if governs(kind, prop):
         return True
     if kind == "flow_bc":
+        if mode.get("Active") is False:
+            return False  # an inactive boundary acts on nothing: its heads and discharges are not used
         behaviour, distribution = _norm(mode.get("Behaviour")), _norm(mode.get("Distribution"))
         if behaviour in ("seepage", "closed"):
             return False

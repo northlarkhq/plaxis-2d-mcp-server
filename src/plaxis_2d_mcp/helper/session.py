@@ -101,6 +101,7 @@ class Session(object):
         self.program_name = None
         self.jobs = {}
         self.active_job = None
+        self.refresh_pending = False  # a job opened or saved-as the project on its own connection
         self._lock = threading.Lock()
         self._ops = {}
         self.state = {}  # per-session memory for operations (e.g. plots made by this server)
@@ -120,6 +121,7 @@ class Session(object):
         if op not in _NEEDS_NO_CONNECTION:
             self._guard_busy(op, kind)
             self.require_connection()
+            self._refresh_if_pending()
             self._reset_caches()
             self._ping()
             if self.program == "input" and _uses_phases(op, args or {}):
@@ -233,6 +235,23 @@ class Session(object):
         if self.server is None or self.g is None:
             raise HelperError("NOT_CONNECTED", "Not connected to PLAXIS %s; call connect." % self.program.title(),
                               retryable=True)
+
+    def _refresh_if_pending(self):
+        """Reconnect once after a job opened a project or saved it under a new name on its own connection. This
+        connection's proxies still belong to the old project; PLAXIS objects keep their GUIDs across copies of a
+        model, so a cached proxy can answer for the new project with stale content (seen in 2025.1: design
+        approach factor tables read as empty; after a save-as, "GUID does not refer to object in registry")."""
+
+        if not self.refresh_pending or self.active_job is not None or not self.settings:
+            return
+        self.refresh_pending = False
+        try:
+            self.connect(self.settings)
+        except HelperError:
+            raise
+        except Exception as exc:
+            raise from_plaxis(exc, "Could not reconnect to PLAXIS %s after the project changed."
+                              % self.program.title(), code="CONNECTION_FAILED")
 
     def _reset_caches(self):
         reset = getattr(self.server, "reset_caches", None)

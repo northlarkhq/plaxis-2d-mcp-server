@@ -117,3 +117,69 @@ def test_trough_integral_without_data_is_null_and_edges_warn():
     assert _integrals(["X", "Y", "Uy"], empty)["Uy"] is None
     trough = [[0.0, 0.0, -0.002], [1.0, 0.0, -0.01], [2.0, 0.0, -0.0001]]
     assert _edge_warnings(["X", "Y", "Uy"], trough) and not _edge_warnings(["X", "Y", "Uy"], [[0.0, 0.0, 0.0], [1.0, 0.0, -0.01], [2.0, 0.0, 0.0]])
+
+
+def test_water_conditions_of_merged_polygon_clusters_are_listed():
+    """A polygon merged into a layer gives Soil_2_Soil_8_1 with WaterConditions_2_WaterConditions_8_1: the name
+    cannot be derived from the cluster's, so each cluster's own WaterConditions is used."""
+    from plaxis_2d_mcp.helper import ops_inspect
+    from plaxis_2d_mcp.helper import values as v
+
+    class Named:
+        def __init__(self, name, **members):
+            self.Name = name
+            self.__dict__.update(members)
+
+    plain = Named("Soil_1_1", WaterConditions=Named("WaterConditions_1_1"))
+    merged = Named("Soil_2_Soil_8_1", WaterConditions=Named("WaterConditions_2_WaterConditions_8_1"))
+    g = Named("g", Soils=[plain, merged])
+    names = [v.name_of(w) for _, _, w in ops_inspect.water_conditions(g)]
+    assert names == ["WaterConditions_1_1", "WaterConditions_2_WaterConditions_8_1"]
+
+
+def test_last_mesh_factor_from_the_saved_command_log(tmp_path):
+    from plaxis_2d_mcp.helper import ops_calc
+
+    folder = tmp_path / "model.p2dxdat"
+    folder.mkdir()
+    (folder / "data.success.p2dxlog").write_text("gotomesh\nmesh 0.06 True\nsave \"x\"\ngotomesh\nmesh\n",
+                                                 encoding="utf-8")
+
+    class Named:
+        def __init__(self, **members):
+            self.__dict__.update(members)
+
+    g = Named(Project=Named(Filename=str(tmp_path / "model.p2dx")))
+    out = ops_calc.last_mesh(g)
+    assert out["element_size_factor"] == 0.06 and out["enhanced_refinement"] is True
+    assert out["command"] == "mesh 0.06 True" and out["last_command"] == "mesh"
+    assert ops_calc.last_mesh(Named(Project=Named(Filename=str(tmp_path / "none.p2dx")))) is None
+
+
+def test_inactive_flow_boundary_uses_no_values():
+    from plaxis_2d_mcp.helper import staging
+
+    assert not staging.used("flow_bc", "Href", {"Active": False, "Behaviour": "head", "Distribution": "uniform"})
+    assert staging.used("flow_bc", "Href", {"Active": True, "Behaviour": "head", "Distribution": "uniform"})
+    assert staging.used("flow_bc", "Active", {"Active": False})
+
+
+def test_piece_names_and_geometry_hint():
+    from plaxis_2d_mcp.helper.ops_inspect import piece_base
+    from plaxis_2d_mcp.helper import ops_edit
+
+    assert [piece_base(n) for n in ("Line_3", "Line_3_1", "Exc_OE", "Exc_OE_1", "Polygon_2")] == \
+        [None, "Line_3", None, "Exc_OE", None]
+    hint = ops_edit._geometry_hint({"arguments": [[{"ref": "Exc_3p5_2"}], [0, -0.3]]})
+    assert "Exc_3p5_2 (perhaps a staged piece of Exc_3p5)" in hint and "Exc_OE" not in hint
+    assert "staged piece" not in ops_edit._geometry_hint({"arguments": [[{"ref": "Line_3"}], [0, 1]]})
+
+
+def test_main_connection_is_renewed_after_a_job_changes_the_project(input_session):
+    s = input_session
+    old = s.server
+    s.handle("project_info", {})
+    assert s.server is old  # nothing pending: same connection
+    s.refresh_pending = True
+    s.handle("project_info", {})
+    assert s.server is not old and s.refresh_pending is False

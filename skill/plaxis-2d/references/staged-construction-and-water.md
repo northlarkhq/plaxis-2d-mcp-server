@@ -27,7 +27,7 @@ A common pattern; the user's design decides the real sequence.
 1. **Initial phase**: K0 procedure (or gravity loading for sloping ground), phreatic water level, no design approach.
 2. **Wall installation and surcharge**: activate wall plates and interfaces, surcharge loads.
 3. **First excavation**: often with `Deform.ResetDisplacementsToZero = true` so wall movements count from the start of excavation.
-4. For each support level: **excavate** to a level below the support (deactivate the soil clusters, make their water Dry, update the water level or flow boundaries), then **install the support** (activate the strut or anchor, set prestress).
+4. For each support level: **excavate** to a level below the support (deactivate the soil clusters, make their water Dry, keep every active cluster below the excavation level wet, update the water level or flow boundaries), then **install the support** (activate the strut or anchor, set prestress).
 5. **Final excavation level**; sometimes an over-excavation allowance as a separate stage.
 6. **Permanent works and removal of temporary supports**: cast slabs, remove struts, backfill.
 7. **Long-term** stage if needed (e.g. reduced long-term stiffness of concrete, drained parameters, long-term water level).
@@ -38,7 +38,7 @@ Name phases by what they do and the level (e.g. "Excavate to -8.5", "Install S2"
 
 - `set_active(objects, phases, active)` switches objects on or off in the listed phases and reads `Active` back per phase. On a geometric line or polygon it switches every feature on it (plate, interfaces, loads on that line), and also any groundwater flow boundary on the line (a seepage boundary by default) and the interfaces' `ActiveInFlow`/`Permeable`. For a wall inside the model, switch those flow boundaries off again (or activate the plate and interfaces instead), and decide whether the interfaces should block flow.
 - Soil clusters: find them by geometry, e.g. `list_objects(kind="soil", x_range=[x_left_wall, x_right_wall], y_range=[new_level, previous_level], mode="inside", phase=..., compact=true)`. Cluster names change after remeshing.
-- A soil cluster `Soil_i_j` and its water conditions `WaterConditions_i_j` share the suffix: handle them together.
+- Handle a soil cluster and its water conditions together. Reach the water conditions as `<Soil>.WaterConditions`: their own name usually shares the cluster's suffix (`Soil_i_j` / `WaterConditions_i_j`) but not always (see "Read water conditions reliably").
 - An object that is never active in any phase is worth reporting to the user (do not delete it unasked).
 
 ## Extending a structure (e.g. lowering a wall toe)
@@ -60,9 +60,62 @@ Name phases by what they do and the level (e.g. "Excavate to -8.5", "Install S2"
 ### Water conditions of clusters
 
 - Initial water table: the simplest is the borehole's head (`set_values(changes=[{"path": "Borehole_1", "property": "Head", "value": -2}])` in soil mode); PLAXIS makes it `BoreholeWaterLevel_1`, the initial phase's global water level. Several boreholes with different heads give an interpolated level. For a level of any shape, create a user water level (`create(kind="water_level", ...)`) and make it the phase's global water level (`run_command(command="setglobalwaterlevel", arguments=[{"ref": "UserWaterLevel_1"}, {"ref": "InitialPhase"}])`; compared as kind `global_water`). Read it back with `list_objects(kind="water_level")`.
-- Each cluster has `WaterConditions_i_j` with `Conditions` such as `"Global level"`, `"Dry"`, `"Head"` (with a reference level), and others.
+- Each cluster has a water conditions object (`<Soil>.WaterConditions`; usually named `WaterConditions_i_j`, not always) with `Conditions` such as `"Global level"`, `"Dry"`, `"Head"` (with a reference level), and others.
 - Excavated (inactive) clusters are normally `"Dry"` in the phase they are excavated and later (cumulative). An inactive cluster's water condition stays Dry; do not try to give it a head.
-- **Setting `Conditions` can change `Active` in that phase** (PLAXIS behaviour: e.g. Global level on an inactive cluster can switch it on; Dry can switch it off). After setting water conditions, read `Active` back and correct it if needed.
+- **Setting `Conditions` can change the water condition's own `Active` in that phase** (PLAXIS behaviour: Global level can switch it on, Dry can switch it off; `set_values` returns it as `Active_after`). Then read the cluster's `Active` on `<Soil>` and correct it if it changed.
+
+### Water conditions in staged excavation
+
+- `"Dry"` only for clusters that are excavated, or that really carry no water.
+- Every **active** cluster at or below the water level or excavation head of that phase keeps `"Global level"` (or its own `"Head"`). That includes:
+  - soil below the final excavation level (FEL);
+  - soil below an intermediate excavation level;
+  - strips between two walls (e.g. between a sheet pile and an RC wall), which are often separate polygon clusters.
+- The rule applies to phases that calculate pore pressures (Phreatic or steady-state flow). A phase on "Use pressures from previous phase" ignores its own water conditions: there, backfill placed above the water level can be active and Dry without effect. Report it; do not treat it as a break.
+- A head boundary on the excavation surface does not make the soil below it wet. If that soil is Dry it carries no pore pressure, and its effective stresses are wrong. This affects passive resistance below the excavation and the soil between walls.
+
+### Re-check water conditions after geometry changes
+
+- After any geometry change, polygon added or deleted, points moved, or remesh, re-check **water conditions together with `Active` and `Material`** for every cluster in the affected zone, in every phase.
+- New clusters take over the staging of the clusters they replace. A model copied from another section and remeshed can carry a Dry condition onto soil that is still in place.
+- Also check the flow boundaries on moved lines: their `Href` (or `h_start`/`h_end`) stays at the old level. Set the new level in every phase where that boundary is active and pore pressures are calculated (`list_objects(kind="flow_bc", phase=...)` shows each segment's position and head). An old head on an inactive boundary, or in a phase on "Use pressures from previous phase", has no effect.
+- Also check plates, interfaces and anchors cut by a moved line: their pieces move with it, and so does their staging. E.g. an RC wall lift cast "to +3.5" casts only to the new level if its piece boundary was on the moved line.
+- Phase names that state an old level (e.g. "Excavate to +3.5") no longer match: tell the user and rename them only when asked.
+
+### Read water conditions reliably
+
+- Read them per cluster, with the cluster's own `Active`:
+  - `read_values(paths=["<Soil>.WaterConditions", ...], properties=["Conditions"], phases=[...])` for the water condition;
+  - `read_values(paths=["<Soil>", ...], properties=["Active"], phases=[...])` (or `list_objects(kind="soil", phase=...)`) for whether the cluster is active;
+  - `<Soil>` is each cluster's name as `list_objects(kind="soil", phase=...)` gives it.
+  - A water condition has its own `Active`, which is not the cluster's: an active backfill cluster can have an inactive Dry water condition. The `Active` in `list_objects(kind="water_conditions", ...)` is the water condition's.
+- Find the clusters by geometry first (`list_objects(kind="soil", x_range=..., y_range=..., phase=...)`).
+- Do not rely on `list_objects(kind="water_conditions")` alone:
+  - water condition names need not match their cluster's (a polygon merged into a layer gets a name of the form `Soil_a_Soil_b_c`, with water conditions `WaterConditions_a_WaterConditions_b_c`); each listed entry gives its cluster as `soil`;
+  - server versions up to 0.1.2 left such clusters out of this list and out of `compare_phases`, `copy_staging` and the phase chain check;
+  - it can return nothing in some modes.
+- Check the count, with the same `phase` for both: `list_objects(kind="water_conditions", phase=...)` must have as many entries as `list_objects(kind="soil", phase=...)` (without a phase in structures mode, soil lists the geometry soils, not the clusters).
+- An empty or short water-conditions list is a reason to read again per cluster, never a finding (golden rule 12).
+
+### Before calculating each excavation phase
+
+0. `check_model(check="phase_chain")`: `water_check` names the phases with a water finding; each of those phase entries holds `active_dry_clusters` (active clusters set Dry, with their extent), `head_not_at_segment_level` (horizontal head boundaries whose head is not their own level), `no_head_at_excavation_level` (a steady-state phase that excavates without an active head boundary at the new level) and `head_above_excavation_level` (in such a phase, active head boundaries above the new level within the excavated width, usually the previous excavation surface's boundary left on). Check each against the phase's excavation level. The check looks only at horizontal head boundaries: read `list_objects(kind="flow_bc", phase=<phase>)` for anything else.
+1. `compare_phases(<parent>, <phase>, kinds=["soil", "water_conditions", "flow_bc"])`. When the parent uses pressures from the previous phase (e.g. a strut installation), compare the water also with the last phase that calculated pore pressures: the parent's own water values can hide or invent differences. The phase chain check does this already and names that phase in `water_compared_with`; `compare_phases` does not: call it with that phase as `phase_a`.
+2. Confirm that only the clusters newly excavated in this phase became inactive and Dry.
+3. Confirm that no active cluster at or below this phase's excavation level is Dry.
+4. Confirm that a head boundary on this phase's excavation surface is **active**, with its head at this phase's excavation level, and that the previous excavation surface's boundary is switched off (also in a branch such as an over-excavation phase).
+
+### Inspecting a model someone else has edited
+
+- Read and record a baseline before the edit: the staged values of the zone and phases concerned.
+- Report differences only for items you read before and after. Never report "no differences" for items that were not read before the edit; say they were not checked.
+
+### When a phase stalls or fails
+
+- If SumMstage stops rising (e.g. a phase ends at 0.69), check that phase's water conditions and pore pressures before blaming the geometry (toe length, strut levels):
+  - `read_values` on the clusters' water conditions;
+  - pore pressures in Output (`get_results` along a line through the passive side and between the walls).
+- Dry soil that should be wet below the excavation loses its passive resistance and can stop the phase.
 
 ### Global water level
 
@@ -85,7 +138,7 @@ Name phases by what they do and the level (e.g. "Excavate to -8.5", "Install S2"
   - If the direction or either head is not clear, ask the user. Do not fall back to a constant head.
   - Set them in one `set_values` call, in this order: `Behaviour` `"Head"`, `Distribution` `"Start/end values"`, `h_start`, `h_end` (each with the phase). PLAXIS reads the distribution back as `"start/endvalues"`.
 - `set_values` adds a note when a value is not used by the boundary's current Behaviour/Distribution (e.g. `h_start` on a uniform boundary): set the Distribution as well.
-- Common set-up: model base closed (or head, if a permeable layer below sets it); far vertical boundaries and ground surface outside the excavation at the groundwater head; the current excavation surface inside the walls at the excavation (dewatered) level; seepage on exposed faces where relevant. Activate the excavation-surface boundary only in its own excavation phase.
+- Common set-up: model base closed (or head, if a permeable layer below sets it); far vertical boundaries and ground surface outside the excavation at the groundwater head; the current excavation surface inside the walls at the excavation (dewatered) level; seepage on exposed faces where relevant. Activate the excavation-surface boundary only in its own excavation phase. Left active in a later phase on "Use pressures from previous phase", it has no effect: report it, it is not an error.
 - New boundary objects (e.g. after adding a split line) read null in older phases; deactivate them there explicitly if their default would be active.
 - Read back `Active`, `Behaviour`, `Distribution` and the values it uses (`Href`, or `h_start` and `h_end`) for every phase you changed: `read_values(paths=[...], properties=["Active", "Behaviour", "Distribution", "Href", "h_start", "h_end"], phases=[...])`.
 - `compare_phases`, `check_model(check="phase_chain")` and `copy_staging` include `Distribution` and the start/end values. A value the boundary does not use in a phase shows as `"(not used)"` and is not copied.

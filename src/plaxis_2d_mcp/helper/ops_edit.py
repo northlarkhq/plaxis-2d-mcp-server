@@ -1,10 +1,13 @@
 """Changing the model in PLAXIS Input: values, activation, new objects, phases, mode, staging copies."""
 
+import re
+
 from .errors import HelperError, from_plaxis, plaxis_text
 from .session import READ, WRITE
 from . import staging
+from .staging import NOT_USED as NOT_USED_TEXT
 from . import values as v
-from .ops_inspect import find_phase
+from .ops_inspect import find_phase, piece_base
 
 MODES = {"soil": "gotosoil", "structures": "gotostructures", "mesh": "gotomesh", "flow_conditions": "gotoflow",
          "staged_construction": "gotostages"}
@@ -140,12 +143,20 @@ def set_values(s, args):
             if not _matches(v.plain(value), shown, raw):
                 row["warning"] = "PLAXIS accepted the change but reads back %r." % (shown,)
             if name == "Conditions" and phase_name is not None:
-                row["note"] = "Setting Conditions can change the water conditions' Active value; check it."
+                try:
+                    row["Active_after"] = staging.cell(owner, "Active", phase)[0]
+                except Exception:
+                    row["Active_after"] = None
+                row["note"] = ("Setting Conditions can change the water conditions' own Active (Active_after, read "
+                               "back now). That is not the soil cluster's Active: read <Soil>.Active for that.")
             if phase_name is not None and len(parts) == 1:
                 unused = _unused_note(owner, name, phase)
                 if unused:
                     row["note"] = unused
-            if name != "Identification" and name != "ShouldCalculate":
+            if "before" in row and "warning" not in row and row["before"] is not None and \
+                    staging.same(row["before"], row.get("value")):
+                row["unchanged"] = True  # the same value as before: nothing to recalculate
+            if name != "Identification" and name != "ShouldCalculate" and not row.get("unchanged"):
                 if phase_name is not None:
                     touched.append(phase)
                 elif str(change.get("path") or "").split(".")[0] in phase_names:
@@ -162,9 +173,37 @@ def set_values(s, args):
             row["error"] = "PLAXIS refused the change: %s" % plaxis_text(exc)
             failed += 1
         results.append(row)
-    out = {"changed": len(results) - failed, "failed": failed, "results": results}
+    unchanged = sum(1 for row in results if row.get("unchanged"))
+    out = {"changed": len(results) - failed - unchanged, "failed": failed, "results": results}
+    if unchanged:
+        out["unchanged"] = unchanged
+        out["unchanged_note"] = "Written with the value it already had (unchanged): no phase is marked for it."
     out.update(mark_for_calculation(g, touched))
     return out
+
+
+def _set_should_calculate(g, phase, name):
+    """Set ShouldCalculate; None when done, else PLAXIS's message. After a "save as" plxscripting can hold a stale
+    handle to the property ("GUID does not refer to object in registry"): fetch the phase again and retry, then
+    set it by name."""
+
+    attempts = (lambda: g.set(phase.ShouldCalculate, True),
+                lambda: (v.refresh(phase), g.set(phase.ShouldCalculate, True)),
+                lambda: g.set(getattr(g, name).ShouldCalculate, True),
+                lambda: getattr(g, name).setproperties("ShouldCalculate", True))
+    error = None
+    for attempt in attempts:
+        try:
+            attempt()
+        except Exception as exc:
+            error = plaxis_text(exc)
+            continue
+        try:
+            if v.plain(getattr(g, name).ShouldCalculate) is True:
+                return None
+        except Exception:
+            return None
+    return error
 
 
 def mark_for_calculation(g, phases):
@@ -189,11 +228,11 @@ def mark_for_calculation(g, phases):
     for phase in every:
         name = v.name_of(phase)
         if name in wanted and v.get(phase, "ShouldCalculate") is False:
-            try:
-                g.set(phase.ShouldCalculate, True)
+            error = _set_should_calculate(g, phase, name)
+            if error is None:
                 marked.append(name)
-            except Exception as exc:
-                failed.append("%s (%s)" % (name, plaxis_text(exc)))
+            else:
+                failed.append("%s (%s)" % (name, error))
     out = {}
     if marked:
         out["marked_for_calculation"] = marked
@@ -220,6 +259,9 @@ def _unused_note(owner, name, phase):
         return None
     if staging.used(kind, name, mode):
         return None
+    if mode.get("Active") is False:
+        return ("%s is set but not used: the boundary is inactive at %s. Activate it there (set_active) if this "
+                "value should act." % (name, v.name_of(phase)))
     shown = ", ".join("%s %r" % (k, mode[k]) for k in sorted(mode))
     return ("%s is not used while %s at %s; set Behaviour/Distribution too (e.g. Distribution \"Start/end values\" "
             "for h_start/h_end)." % (name, shown, v.name_of(phase)))
@@ -715,6 +757,42 @@ def set_mode(s, args):
 
 # -- run_command --------------------------------------------------------------------------------------
 
+_GEOMETRY_COMMANDS = frozenset(("move", "movepoint", "delete", "split", "intersect", "mergeequivalents", "rotate",
+                                "mirror", "array", "decompose", "combine", "extend", "polycurve", "point", "line",
+                                "polygon"))
+_GEOMETRY_CHANGES = frozenset(("move", "movepoint", "delete", "split", "intersect", "rotate", "mirror", "array",
+                                "extend", "combine", "decompose"))
+
+
+def _refs_in(value):
+    if isinstance(value, dict) and isinstance(value.get("ref"), str):
+        return [value["ref"]]
+    if isinstance(value, (list, tuple)):
+        return [name for item in value for name in _refs_in(item)]
+    return []
+
+
+def _geometry_hint(args):
+    """Why a geometry command can fail: the mode, or a staged piece's name, named for the objects passed."""
+
+    text = ("Geometry commands work in structures or soil mode on the geometry names: set_mode(\"structures\"), "
+            "then list_objects there.")
+    pieces = []
+    for name in _refs_in(args.get("arguments") or []):
+        base = piece_base(name)
+        if base:
+            pieces.append("%s (perhaps a staged piece of %s)" % (name, base))
+    if pieces:
+        text += " Names that look like staged-construction pieces, which are refused: %s." % ", ".join(pieces)
+    return text
+
+
+_GEOMETRY_NOTE = ("Geometry changed. Regenerate the mesh with the same factor (project_info -> last_mesh), then "
+                  "re-check the staging in the changed zone in every phase: soil clusters (Active, Material, water "
+                  "conditions), structures split by a moved line (plates, interfaces, anchors: their pieces move "
+                  "with it), the heads of flow boundaries on moved lines, and phase names that state an old level.")
+
+
 def run_command(s, args):
     """Any PLAXIS command on any object (or the model): the way to reach what no other tool covers."""
 
@@ -725,17 +803,29 @@ def run_command(s, args):
     try:
         func = getattr(target, command)
     except Exception:
-        raise HelperError("NOT_FOUND", "%s has no command %r; list_members shows its commands."
-                          % (args.get("path") or "The model", command))
-    arguments = [v.resolve_argument(s.g, a) for a in args.get("arguments") or []]
+        raise HelperError("NOT_FOUND", "%s has no command %r; list_members shows its commands.%s"
+                          % (args.get("path") or "The model", command,
+                             " " + _geometry_hint(args) if command in _GEOMETRY_COMMANDS else ""))
+    try:
+        arguments = [v.resolve_argument(s.g, a) for a in args.get("arguments") or []]
+    except HelperError as exc:
+        if exc.code == "NOT_FOUND" and command in _GEOMETRY_COMMANDS:
+            exc.message += " " + _geometry_hint(args)
+        raise
     try:
         reply = func(*arguments)
     except Exception as exc:
         if len(arguments) == 1 and isinstance(arguments[0], list) and len(arguments[0]) > 1:
             # a list given as one argument where PLAXIS wants one object per call (e.g. delete)
             return _run_for_each(command, func, arguments[0], args, exc)
-        raise from_plaxis(exc, "%s failed." % command)
-    return {"command": command, "path": args.get("path") or "(the model)", "result": v.plain(reply)}
+        error = from_plaxis(exc, "%s failed." % command)
+        if command in _GEOMETRY_COMMANDS:
+            error.message += " " + _geometry_hint(args)
+        raise error
+    out = {"command": command, "path": args.get("path") or "(the model)", "result": v.plain(reply)}
+    if command in _GEOMETRY_CHANGES:
+        out["note"] = _GEOMETRY_NOTE
+    return out
 
 
 def _run_for_each(command, func, items, args, first_error):
@@ -844,12 +934,15 @@ def copy_staging(s, args):
             report.update(mark_for_calculation(g, [t for t in targets
                                                    if any(c["phase"] == v.name_of(t) for c in report["changes"])]))
         report["note"] = ("Unset (null) target values that already inherit the right value are left alone "
-                          "(left_inherited); fill_inherited=true writes them too. Values the source phase's "
-                          "Behaviour/Distribution does not use are not copied (not_used).")
+                          "(left_inherited); fill_inherited=true writes them too. not_used counts values the "
+                          "source phase does not use and so are not copied: e.g. Pref/Pinc/RefPos/Level of water "
+                          "conditions that are not User-defined or Head, or flow boundary values their "
+                          "Behaviour/Distribution does not use.")
         return report
 
-    return s.start_job("copy_staging", {"from_phase": source_name, "to_phases": target_names,
-                                        "dry_run": dry_run}, runner, exclusive=True)
+    echo = {"from_phase": source_name, "to_phases": target_names, "dry_run": dry_run}
+    echo.update({k: args[k] for k in ("kinds", "objects", "properties", "fill_inherited") if args.get(k)})
+    return s.start_job("copy_staging", echo, runner, exclusive=True)
 
 
 # members of a phase that are identity, results or bookkeeping rather than calculation settings
@@ -929,6 +1022,9 @@ def compare_phases(s, args):
                     compared += 1
                     if staging.same(va, vb):
                         continue
+                    if kind == "flow_bc" and prop != "Active" and mode_a.get("Active") is False and \
+                            mode_b.get("Active") is False:
+                        continue  # inactive in both phases: its Behaviour/Distribution act on nothing
                     if ignore_water and kind in staging.WATER_KINDS:
                         water_ignored += 1
                         continue
@@ -939,6 +1035,10 @@ def compare_phases(s, args):
         settings = settings_differences(a, b)
         out = {"phase_a": v.name_of(a), "phase_b": v.name_of(b), "compared": compared,
                "difference_count": len(diffs), "differences": diffs[:300], "settings": settings}
+        if any(NOT_USED_TEXT in (d.get(v.name_of(a)), d.get(v.name_of(b))) for d in diffs if isinstance(d, dict)):
+            out["not_used_note"] = ("\"(not used)\": the object does not use that value in that phase (its "
+                                    "Behaviour/Distribution or Conditions does not use it, or the flow boundary is "
+                                    "inactive).")
         if len(diffs) > 300:
             out["differences_truncated"] = True
         if water_ignored:
@@ -947,7 +1047,9 @@ def compare_phases(s, args):
                                  "and flow boundaries are not used; those differences are only counted." % v.name_of(b))
         return out
 
-    return s.start_job("compare_phases", {"phase_a": a_name, "phase_b": b_name}, runner, exclusive=False)
+    echo = {"phase_a": a_name, "phase_b": b_name}
+    echo.update({k: args[k] for k in ("kinds", "objects", "properties") if args.get(k)})
+    return s.start_job("compare_phases", echo, runner, exclusive=False)
 
 
 def register(s):

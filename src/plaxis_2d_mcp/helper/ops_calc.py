@@ -296,6 +296,53 @@ def mesh_state(g):
     return out or None
 
 
+# PLAXIS's mesh without arguments keeps the project's current settings (seen in PLAXIS 2D 2025.1: a project
+# meshed with 0.08 remeshes at 0.08, one meshed with 0.06 at 0.06)
+_MESH_LINE = re.compile(r"^_?mesh(?:\s+(.*))?$")
+
+
+def last_mesh(g):
+    """The mesh commands in the saved project's command log (<project>.p2dxdat/*.p2dxlog): PLAXIS has no readable
+    mesh setting, so this is the only record of the element size factor. {"command", "element_size_factor",
+    "enhanced_refinement", "note"} for the last mesh command that gave a factor (plus "last_command" when a later
+    one gave none), or None."""
+
+    filename = v.plain(v.get(v.get(g, "Project"), "Filename"))
+    if not filename:
+        return None
+    folder = os.path.splitext(filename)[0] + ".p2dxdat"
+    logs = sorted(glob.glob(os.path.join(folder, "*.p2dxlog")), key=os.path.getmtime)
+    last, with_factor = None, None
+    for path in logs[-1:]:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    match = _MESH_LINE.match(line.strip())
+                    if not match:
+                        continue
+                    last = line.strip()
+                    if match.group(1):
+                        with_factor = (last, match.group(1).split())
+        except OSError:
+            return None
+    if last is None:
+        return None
+    out = {"note": "From the saved project's command log: changes since the last save are not in it."}
+    if with_factor:
+        out["command"], words = with_factor
+        try:
+            out["element_size_factor"] = float(words[0])
+        except ValueError:
+            pass
+        if len(words) > 1:
+            out["enhanced_refinement"] = words[1].lower() == "true"
+        if last != with_factor[0]:
+            out["last_command"] = last
+    else:
+        out["command"] = last
+    return out
+
+
 def generate_mesh(s, args):
     _require_input(s)
     size = args.get("element_size_factor")
@@ -306,6 +353,10 @@ def generate_mesh(s, args):
 
     def runner(server, g, job):
         job.current = {"meshing": True}
+        try:
+            previous = last_mesh(g) if size is None else None
+        except Exception:
+            previous = None
         go_to(g, "mesh")
         started = time.time()
         try:
@@ -318,6 +369,11 @@ def generate_mesh(s, args):
             out["mesh"] = state
             out["note"] = ("PLAXIS's reply counts the soil elements; mesh.elements (MeshStatus) also counts the "
                            "line elements of plates, interfaces and anchors.")
+        if size is None:
+            known = previous.get("command") if previous else None
+            out["mesh_note"] = ("No element_size_factor given: PLAXIS kept the project's current mesh settings%s. "
+                                "Pass element_size_factor (and enhanced_refinement) to be sure of the factor."
+                                % (" (the last saved mesh command was '%s')" % known if known else ""))
         return out
 
     return s.start_job("generate_mesh", {"element_size_factor": size, "enhanced_refinement": enhanced}, runner)

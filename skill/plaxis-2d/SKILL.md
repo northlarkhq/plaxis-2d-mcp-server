@@ -36,7 +36,7 @@ Tools that exist on both sides take `target="input"` or `target="output"`. The s
 9. **Report failures by their message.** Quote PLAXIS's message and the phase's reached values (`calculation_log`, `list_steps`), never a bare code.
 10. **Keep big results out of the chat.** Export tables to CSV with `export_results` and report the file path plus the min/max the tool returns. Use `summary_only=true` on `get_results` when you only need extremes.
 11. **Engineering judgement stays with the engineer.** Flag anything that looks wrong (parameters, factors, staging, water); do not silently "fix" it. When details are missing (levels, parameters, sequence, factors), ask for them in one go instead of assuming "typical" values. If the user tells you to assume, state each assumption and repeat it in the final report.
-12. **Empty is not a fact.** If a tool fails to connect or returns nothing unexpected, check `status` before drawing conclusions about the model.
+12. **Empty is not a fact.** If a tool fails to connect or returns nothing unexpected, check `status` before drawing conclusions about the model. An empty or partial list of water conditions, flow boundaries or clusters must be read again before any conclusion: in another mode, or per object with `read_values`. Never report "no differences" for something you did not read before the change.
 
 ## Paths and files
 
@@ -71,8 +71,9 @@ Summarise for the user: stratigraphy and materials, structures, construction seq
 - New phases: `create_phase(reference_phase, position="after")` adds a child; `position="before"` inserts into the chain (the reference phase then starts from the new phase and needs recalculating). PLAXIS gives a new phase default calculation settings and no design approach: the reply lists `settings_not_copied` and a `design_approach_warning`; set what should carry over. Then set only what differs and confirm with `compare_phases(parent, new)`.
 - Remove phases with `delete_phase(phase, reparent_children_to=<its PreviousPhase>)`. Moved phases and everything after them must be recalculated before their results are used.
 - Make phases match another phase: `copy_staging(from_phase, to_phases, kinds, objects, dry_run=true)` first, show the change counts, then run it with `dry_run=false`.
-- New geometry, structures, loads, materials: `create(kind=...)`. Anything no tool covers: `run_command` (see `list_members` for an object's commands).
-- After geometry changes, regenerate the mesh (`generate_mesh`) and re-find soil clusters by geometry: their names may have changed.
+- New geometry, structures, loads, materials: `create(kind=...)`. Anything no tool covers: `run_command` (see `list_members` for an object's commands). Geometry commands (`move`, `delete`, ...) work in structures or soil mode on the geometry names: `set_mode("structures")` and list the objects there first (e.g. `Line_3`, not its staged piece `Line_3_1`).
+- After geometry changes, regenerate the mesh (`generate_mesh` with the same `element_size_factor` and `enhanced_refinement` as before: `project_info` gives them as `last_mesh`) and re-find soil clusters by geometry: their names may have changed. Then re-check, in every phase: `Active`, `Material` **and water conditions** of every cluster in the changed zone (new clusters take over old staging); the heads of flow boundaries on moved lines; structures cut by a moved line (their pieces move with it); and phase names that state an old level.
+- Water in staged excavation: `"Dry"` only for excavated clusters. Every active cluster at or below the phase's water level or excavation head keeps `"Global level"` (or its own head), including soil below the excavation and strips between two walls. Read `Conditions` per cluster on `<Soil>.WaterConditions` and the cluster's `Active` on `<Soil>` (the water condition's own `Active` is not the cluster's), and before calculating each excavation phase confirm with `compare_phases(parent, phase, kinds=["soil", "water_conditions", "flow_bc"])`. A stalled phase: check water conditions and pore pressures before blaming the geometry.
 
 Details: `references/staged-construction-and-water.md` and `references/modelling-practice.md`.
 
@@ -135,7 +136,7 @@ Set staged values (deactivate excavated soil, make its water Dry, prestress a st
 ```json
 set_values {"changes": [
   {"path": "Soil_4_2", "property": "Active", "value": false, "phase": "Phase_6"},
-  {"path": "WaterConditions_4_2", "property": "Conditions", "value": "Dry", "phase": "Phase_6"},
+  {"path": "Soil_4_2.WaterConditions", "property": "Conditions", "value": "Dry", "phase": "Phase_6"},
   {"path": "NodeToNodeAnchor_2_1", "property": "AdjustPrestress", "value": true, "phase": "Phase_7"},
   {"path": "NodeToNodeAnchor_2_1", "property": "PrestressForce", "value": -300, "phase": "Phase_7"}]}
 ```
@@ -188,7 +189,7 @@ factor_links {"design_approach": "DesignApproach_2",
 ## Key PLAXIS facts
 
 - **Write enums as text**: `PorePresCalcType` `"Phreatic"`, `"Use pressures from previous phase"`, `"Steady state groundwater flow"`; `DeformCalcType` e.g. `"Plastic"`, `"Safety"`, `"Consolidation"`; water conditions `"Dry"`, `"Head"`, `"Global level"`; flow boundaries `"Head"`, `"Closed"`, `"Seepage"`, and their `Distribution` `"Uniform"` or `"Start/end values"` (a head that changes along a segment always uses start/end values: see `references/staged-construction-and-water.md`). Reads may return codes; do not rely on remembered code numbers, compare with a phase whose setting you know.
-- **Setting a water condition's `Conditions` can change its `Active`** in that phase (PLAXIS does this itself). Read `Active` back after setting water conditions.
+- **Setting a water condition's `Conditions` can change the water condition's own `Active`** in that phase (PLAXIS does this itself; `set_values` returns it as `Active_after`). The cluster's `Active` on `<Soil>` is separate: read it too.
 - **A phase on "Use pressures from previous phase" ignores its own water conditions and flow boundaries**; differences there are not errors.
 - **`Deform.UseDefaultIterationParams` must be false** before `Deform.MaxSteps`, `Deform.ToleratedError`, `Deform.MaxIterations`, `Deform.ArcLengthControl` and similar can be set. Put both changes in one `set_values` list.
 - **Editing a phase does not change later phases that have their own (explicit) value**; only inherited (null) values follow. After an edit, check the later phases (`compare_phases`, `check_model(check="phase_chain")`) and set or copy the value where it must hold.
