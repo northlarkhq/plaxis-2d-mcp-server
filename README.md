@@ -8,6 +8,13 @@ models, stage construction phases, mesh and calculate, then read results, export
 > owner. Check every result yourself: this tool drives your FE software, it does not take engineering
 > responsibility.
 
+## Demo
+
+https://github.com/user-attachments/assets/2cd6ed8d-b35b-4902-9e31-e2c3a581f69b
+
+A one-minute demo: Claude rebuilds a PLAXIS 2D model from a report, runs all ten phases and reads the wall
+deflections (the 24-minute calculation is sped up).
+
 ## What it does
 
 One server, `plaxis-2d`, drives both programs. Tools that exist on both take `target="input"` or
