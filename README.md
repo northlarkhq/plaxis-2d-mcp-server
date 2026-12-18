@@ -1,5 +1,7 @@
 # PLAXIS 2D MCP Server
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-northlarkhq-plaxis-2d-mcp-server-758ae79a/badge.svg)](https://www.tensorblock.co/mcp/servers/github-northlarkhq-plaxis-2d-mcp-server-758ae79a)
+
 An unofficial [Model Context Protocol](https://modelcontextprotocol.io) server that lets Claude (or another MCP
 client) work with **PLAXIS 2D Input and Output** through their remote scripting servers: inspect and change
 models, stage construction phases, mesh and calculate, then read results, export tables and plots.
