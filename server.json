@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.northlarkhq/plaxis-2d-mcp-server",
+  "title": "PLAXIS 2D (unofficial)",
+  "description": "Unofficial MCP server for PLAXIS 2D on Windows: edit models, run calculations and read results.",
+  "version": "0.1.4",
+  "repository": { "url": "https://github.com/northlarkhq/plaxis-2d-mcp-server", "source": "github" },
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/northlarkhq/plaxis-2d-mcp-server/releases/download/v0.1.4/plaxis-2d-0.1.4.mcpb",
+      "fileSha256": "8409e25686235b3608e26d1ef2344432b326aed65d2c5cb37941bfccecf1e041",
+      "transport": { "type": "stdio" }
+    }
+  ]
+}
