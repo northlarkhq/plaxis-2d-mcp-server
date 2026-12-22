@@ -580,8 +580,10 @@ def build_server(hub: Hub) -> FastMCP:
         """Checks of the Input model.
         - phase_chain: each phase's staging against its previous phase (values that apply, own or inherited):
           what changes per phase, by kind (the global water level and model boundaries included), and phases
-          that look staged from the wrong parent; max_differences listed per phase. Water values are
-          skipped for phases that take pore pressures from the previous phase. Runs as a job (slow on big
+          that look staged from the wrong parent; max_differences listed per phase (0: counts only). Water
+          values are skipped for phases that take pore pressures from the previous phase. water_check names
+          the phases where water looks wrong: active clusters set Dry, dug clusters left wet, Head boundaries off their level or
+          under active soil, excavation surfaces without a head or with an old one left on above. Runs as a job (slow on big
           models: roughly 10-20 ms per value and phase; e.g. 5 phases x 1,800 values took 100 s).
         - design_approach: partial factors of each design approach, which phases use one, whether factors
           above 1 have material links (PLAXIS cannot report links: only those made with factor_links are

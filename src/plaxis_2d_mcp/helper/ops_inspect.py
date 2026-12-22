@@ -249,7 +249,7 @@ def read_values(s, args):
     if not paths or not properties:
         raise HelperError("INVALID_ARGUMENT", "paths and properties are both required.")
     phases = [find_phase(s.g, p) for p in phase_names]
-    rows = []
+    rows, staged = [], False
     for path in paths:
         row = {"path": path}
         try:
@@ -272,7 +272,11 @@ def read_values(s, args):
                                             for p in pieces}
                 else:
                     target = v.resolve(obj, prop, base=path)
-                    values[prop] = v.plain(target)
+                    if v.is_staged(target):  # its value without a phase is no phase's value (e.g. Active)
+                        values[prop] = {"staged": True}
+                        staged = True
+                    else:
+                        values[prop] = v.plain(target)
             except HelperError as exc:
                 values[prop] = {"error": exc.message}
         if phases:
@@ -282,6 +286,9 @@ def read_values(s, args):
         row["values"] = values
         rows.append(row)
     out = {"properties": properties, "rows": rows}
+    if staged:
+        out["staged_note"] = ("{\"staged\": true}: the property has a value per phase; read it again with phases=[...]. "
+                              "PLAXIS's value without a phase is not any phase's value, so it is not shown.")
     if phases:
         out["phases"] = [v.name_of(p) for p in phases]
         out["note"] = ("A null staged value is not set in that phase: PLAXIS uses the value of the phase's "
@@ -294,10 +301,21 @@ def _not_used(obj, properties, phases):
     Pref of water conditions on Global level): PLAXIS keeps old values in them."""
 
     from . import staging
+    out = {}
+    below = {}
+    for prop in properties:
+        if "." in prop:  # "WaterConditions.Pref" of a soil cluster: judged on the object it belongs to
+            below.setdefault(prop.rsplit(".", 1)[0], []).append(prop.rsplit(".", 1)[1])
+    for path, names in below.items():
+        try:
+            owner = v.resolve(obj, path)
+        except HelperError:
+            continue
+        for name, unused in _not_used(owner, names, phases).items():
+            out.setdefault(name, []).extend("%s.%s" % (path, n) for n in unused)
     kind = staging.kind_of(obj)
     if kind is None:
-        return {}
-    out = {}
+        return out
     for phase in phases:
         try:
             mode = staging.mode_at(kind, obj, phase)
@@ -306,7 +324,7 @@ def _not_used(obj, properties, phases):
         names = [p for p in properties if not staging.governs(kind, p) and not staging.used(kind, p, mode)
                  and v.member(obj, p)[0]]
         if names:
-            out[v.name_of(phase)] = names
+            out.setdefault(v.name_of(phase), []).extend(names)
     return out
 
 

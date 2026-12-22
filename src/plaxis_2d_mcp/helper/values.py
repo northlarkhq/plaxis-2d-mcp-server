@@ -146,9 +146,15 @@ def resolve(root, path, base=None):
         except HelperError:
             raise
         except Exception:
+            if is_staged(current) and len(walked) > 0:
+                raise HelperError("NEEDS_PHASE", "%s has a value per phase: give phases to read %s of it."
+                                  % (".".join(str(w) for w in walked), token))
             raise HelperError("NOT_FOUND", "%s has no %r." % (".".join(str(w) for w in walked) or "The model",
                                                               token))
         walked.append(token)
+    if walked and is_command(current):  # names are matched without case: "Echo" must not pass for an object
+        raise HelperError("NOT_FOUND", "%s is a PLAXIS command, not an object or property; run_command runs it."
+                          % ".".join(str(w) for w in walked))
     return current
 
 
@@ -258,16 +264,37 @@ def describe_value(raw):
 
 
 def staged_value(obj, prop_name, phase):
-    """The value of a phase-dependent (staged) property at one phase; None when unset there."""
+    """The value of a phase-dependent (staged) property at one phase; None when unset there. The property can be on
+    an object below this one ("WaterConditions.Conditions" of a soil cluster), as in set_values."""
 
+    through = None  # the staged reference passed on the way ("Material" of "Material.EI")
+    if "." in prop_name:
+        below, prop_name = prop_name.rsplit(".", 1)
+        for part in below.split("."):
+            holder, obj = obj, resolve(obj, part, base=name_of(obj))
+            if is_staged(obj):
+                through = "%s.%s" % (name_of(holder) or "The object", part)
+                try:
+                    obj = obj[phase]
+                except Exception:
+                    obj = None
+                if obj is None:
+                    return None  # not set in this phase, like any null staged value
     try:
         prop = getattr(obj, prop_name)
     except Exception:
         raise HelperError("NOT_FOUND", "%s has no property %r." % (name_of(obj) or "The object", prop_name))
+    if is_command(prop):
+        raise HelperError("NOT_FOUND", "%s.%s is a PLAXIS command, not a property; run_command runs it."
+                          % (name_of(obj) or "The object", prop_name))
+    if through and not is_staged(prop):  # a plain value of the object that applies in this phase
+        return plain(prop)
     try:
         return plain(prop[phase])
     except Exception as exc:
         # never fall back to the property's non-staged value: it would look like the phase's value
         from .errors import plaxis_text
-        raise HelperError("NOT_STAGED", "%s.%s has no value per phase (%s); read it without phases."
-                          % (name_of(obj) or "The object", prop_name, plaxis_text(exc)))
+        text = plaxis_text(exc)
+        python = "subscriptable" in text or "indices must be" in text  # says nothing to a PLAXIS user
+        raise HelperError("NOT_STAGED", "%s.%s has no value per phase%s; read it without phases."
+                          % (name_of(obj) or "The object", prop_name, "" if python else " (%s)" % text))

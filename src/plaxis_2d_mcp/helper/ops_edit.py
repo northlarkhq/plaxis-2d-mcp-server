@@ -61,6 +61,10 @@ def _matches(wanted, shown, raw):
     return isinstance(wanted, int) and not isinstance(wanted, bool) and number == wanted
 
 
+def _piece(g, name):
+    return getattr(g, name)
+
+
 # -- set_values ---------------------------------------------------------------------------------
 
 def set_values(s, args):
@@ -74,6 +78,11 @@ def set_values(s, args):
     g = s.g
     results, failed = [], 0
     touched = []
+    after, final, judge = [], [], []  # read back / judged once every change is made: a later change (Active) can decide it
+    start, start_plain = {}, {}  # each value before the call's first change to it: {(object, property, phase): (own,
+    # value that applies)} and {path: value} for those without a phase
+    plain, row_settled = [], set()
+    everywhere = []  # objects (materials ...) changed in a way that is not tied to a phase
     phase_names = {v.name_of(p) for p in list(v.get(g, "Phases") or [])}
     for change in changes:
         row = {k: change.get(k) for k in ("path", "property", "phase") if change.get(k) is not None}
@@ -105,6 +114,8 @@ def set_values(s, args):
                     # a feature's own name (FixedEndAnchor_1) reads a list over its staged pieces
                     # (FixedEndAnchor_1_1 ...), but PLAXIS sets staged values only on the pieces
                     row["before"] = _one(before)
+                    for piece in pieces:
+                        _remember(start, piece, name, phase)
                     methods = [staging.write(g, piece, name, phase, value) for piece in pieces]
                     row["method"] = methods[0]
                     row["applied_to"] = [v.name_of(piece) for piece in pieces]
@@ -112,7 +123,12 @@ def set_values(s, args):
                     shown = _one([c[0] for c in cells])
                     raw = cells[0][1] if len(cells) == 1 else None
                 else:
+                    if before is None:  # not set in this phase: the inherited value applied until now
+                        applied, _, source = staging.inherited(owner, name, phase)
+                        if source:
+                            row["inherited_before"] = _one(applied)
                     row["before"] = _one(before)
+                    _remember(start, owner, name, phase)
                     row["method"] = staging.write(g, owner, name, phase, value)
                     shown, raw = staging.cell(owner, name, phase)
                     shown = _one(shown)
@@ -142,27 +158,37 @@ def set_values(s, args):
             row["value"] = shown
             if not _matches(v.plain(value), shown, raw):
                 row["warning"] = "PLAXIS accepted the change but reads back %r." % (shown,)
-            if name == "Conditions" and phase_name is not None:
-                try:
-                    row["Active_after"] = staging.cell(owner, "Active", phase)[0]
-                except Exception:
-                    row["Active_after"] = None
-                row["note"] = ("Setting Conditions can change the water conditions' own Active (Active_after, read "
-                               "back now). That is not the soil cluster's Active: read <Soil>.Active for that.")
-            if phase_name is not None and len(parts) == 1:
-                unused = _unused_note(owner, name, phase)
-                if unused:
-                    row["note"] = unused
             if "before" in row and "warning" not in row and row["before"] is not None and \
                     staging.same(row["before"], row.get("value")):
                 row["unchanged"] = True  # the same value as before: nothing to recalculate
-            if name != "Identification" and name != "ShouldCalculate" and not row.get("unchanged"):
-                if phase_name is not None:
-                    touched.append(phase)
-                elif str(change.get("path") or "").split(".")[0] in phase_names:
-                    touched.append(v.resolve(g, str(change["path"]).split(".")[0]))
+            water = phase_name is not None and staging.kind_of(owner) == "water_conditions"
+            if water and name == "Conditions" and not row.get("unchanged"):
+                after.append((row, "Active_after", owner, "Active", phase))
+                row["note"] = ("Setting Conditions can change the water conditions' own Active (Active_after, read "
+                               "back after every change in this call): Dry switches it off. That is not the soil "
+                               "cluster's Active: read <Soil>.Active for that.")
+            elif water and name == "Active" and not row.get("unchanged"):
+                after.append((row, "Conditions_after", owner, "Conditions", phase))
+                row["note"] = ("This is the water conditions' own Active, and changing it changes their Conditions "
+                               "(Conditions_after, read back after every change in this call): false makes them Dry. "
+                               "To switch the soil cluster off use <Soil>.Active (set_active).")
+            elif name in _COUPLED and staging.kind_of(owner) == "interface" and phase_name is not None:
+                after.append((row, _COUPLED[name] + "_after", owner, _COUPLED[name], phase))
+                row["coupled_note"] = ("PLAXIS can change an interface's ActiveInFlow and Permeable with each other: "
+                                       "%s_after is read back after every change in this call." % _COUPLED[name])
+            owners = [_piece(g, n) for n in row["applied_to"]] if "applied_to" in row else [owner]
+            if phase_name is not None:
+                final.append((row, owners, name, phase))
+                judge.append((row, owners, name, phase))
+            else:
+                key = "%s.%s" % (change.get("path") or "", prop)
+                start_plain.setdefault(key, row["before"])
+                top = str(change.get("path") or "").split(".")[0]
+                plain.append((row, owners, name, key, top if top in phase_names else None))
         except HelperError as exc:
             row["error"] = exc.message
+            if exc.code == "NEEDS_PHASE":
+                row.pop("before", None)  # a staged property's value without a phase is no phase's value
             if "read-only" in exc.message and change.get("property", "").startswith("Deform.") and \
                     "UseDefaultIterationParams" not in change.get("property", ""):
                 row["hint"] = ("PLAXIS keeps the iteration settings read-only while the phase uses its defaults: "
@@ -173,13 +199,92 @@ def set_values(s, args):
             row["error"] = "PLAXIS refused the change: %s" % plaxis_text(exc)
             failed += 1
         results.append(row)
+    for row, key, owner, prop, phase in after:
+        try:
+            row[key] = staging.cell(owner, prop, phase)[0]
+        except Exception:
+            row[key] = None
+    settled = {}  # id(row) -> [(own, applying) value of each object before the call]
+    for row, owners, name, phase in final:
+        was = settled[id(row)] = [start[(v.name_of(o), name, v.name_of(phase))] for o in owners]
+        try:
+            ends = [_one(staging.cell(o, name, phase)[0]) for o in owners]
+        except Exception:
+            continue
+        _ends_at(row, _one(ends) if "applied_to" in row else ends[0],
+                 all(own is not None and staging.same(end, own) for (own, _), end in zip(was, ends)))
+        if all(applying is not None and staging.same(end, applying) for (_, applying), end in zip(was, ends)):
+            row_settled.add(id(row))
+    for row, owners, name, key, phase_path in plain:
+        try:
+            ends = _one([v.shown(o, name) for o in owners])
+        except Exception:
+            ends = row.get("value")
+        first = start_plain[key]
+        same = first is not None and staging.same(ends, first)
+        if same and (name == "DeformCalcType" or name == "UseDefaultIterationParams" and first is False):
+            # PLAXIS may reset other settings with these: there and back is not certain to be the same
+            same = bool(row.get("unchanged")) and staging.same(row.get("before"), first)
+        _ends_at(row, ends, same)
+        if phase_path and name not in ("Identification", "ShouldCalculate") and not row.get("unchanged"):
+            touched.append(v.resolve(g, phase_path))
+        elif not phase_path and name not in _LABELS and not row.get("unchanged"):
+            everywhere.append(row.get("renamed") or str(row.get("path") or "the model"))
+    children, water_acts = None, _water_rule(g)
+    own_flag = {str(row.get("path")): row.get("value") for row in results
+                if row.get("property") == "ShouldCalculate" and "error" not in row}
+    for row, owners, name, phase in judge:
+        dry = any(_is_dry(name, applying) for _, applying in settled[id(row)]) or \
+            any(_is_dry(name, x) for x in _flat(row.get("value")))
+        acts = lambda owner, at: water_acts(owner, name, at, dry)
+        notes = [_unused_note(owner, name, phase) or (None if acts(owner, phase) else _WAITS % v.name_of(phase))
+                 for owner in owners]
+        if any(notes):
+            row["note"] = next(n for n in notes if n)
+        if all(notes):
+            row["not_used"] = True
+        elif name in ("Conditions", "Active") and staging.kind_of(owners[0]) == "water_conditions" and \
+                v.get(phase, "PorePresCalcType") == staging.PORE_PRESSURES_FROM_PREVIOUS:
+            row["note"] = (row.get("note", "") + " " + _DRY_ACTS % v.name_of(phase)).strip()
+        if row.get("unchanged") or id(row) in row_settled:
+            continue  # what applies in the phase is the same as before: nothing to recalculate
+        if not all(notes):
+            touched.append(phase)
+            continue
+        children = _children(g) if children is None else children
+        later = [p for owner in owners for p in _acts_in(owner, name, phase, children, acts)]
+        if later:
+            row["used_later"] = sorted({v.name_of(p) for p in later})
+            row["note"] += " Phases that inherit it and use it: %s." % ", ".join(row["used_later"])
+            touched.extend(later)
     unchanged = sum(1 for row in results if row.get("unchanged"))
     out = {"changed": len(results) - failed - unchanged, "failed": failed, "results": results}
     if unchanged:
         out["unchanged"] = unchanged
-        out["unchanged_note"] = "Written with the value it already had (unchanged): no phase is marked for it."
-    out.update(mark_for_calculation(g, touched))
+        out["unchanged_note"] = ("unchanged: the value is what it was before this call; no phase is marked for it.")
+    out.update(mark_for_calculation(g, touched, keep=[n for n, flag in own_flag.items() if flag is False]))
+    if everywhere and any(v.get(p, "ShouldCalculate") is False for p in list(v.get(g, "Phases") or [])):
+        out["results_warning"] = (
+            "%s changed for the whole model (e.g. a material), not in a phase, and no phase was marked for that: "
+            "existing results of the phases that use it no longer match the model. Calculate the first phase that uses "
+            "it and every phase after it (calculate(phases=[...]))." % ", ".join(sorted(set(everywhere))[:10]))
     return out
+
+
+_LABELS = ("Identification", "Name", "Comments", "Colour", "Color", "ShouldCalculate")  # no effect on results
+
+
+def _ends_at(row, value, as_before):
+    """Correct a result row to the value at the end of the call; as_before: it equals the one before the call."""
+
+    if not staging.same(value, row.get("value")):
+        row["value"] = value
+        row["warning"] = ("A later change in this call altered this value again: value is what it is now. Set the "
+                          "values that belong together in the right order, or only the one that decides.")
+    if as_before:
+        row["unchanged"] = True
+    else:
+        row.pop("unchanged", None)
 
 
 def _set_should_calculate(g, phase, name):
@@ -206,7 +311,7 @@ def _set_should_calculate(g, phase, name):
     return error
 
 
-def mark_for_calculation(g, phases):
+def mark_for_calculation(g, phases, keep=()):
     """Mark changed phases, and every phase that continues from them, for calculation.
 
     PLAXIS's scripting does not do it (seen in 2024.2/2025.1: a calculated phase changed by script keeps
@@ -225,6 +330,8 @@ def mark_for_calculation(g, phases):
                 wanted.add(name)
                 grew = True
     marked, failed = [], []
+    kept = [n for n in keep if n in wanted]  # the same call set their ShouldCalculate false: that stays
+    wanted.difference_update(kept)
     for phase in every:
         name = v.name_of(phase)
         if name in wanted and v.get(phase, "ShouldCalculate") is False:
@@ -236,9 +343,13 @@ def mark_for_calculation(g, phases):
     out = {}
     if marked:
         out["marked_for_calculation"] = marked
-        out["calculation_note"] = ("These phases had results; they (and the phases that continue from them) are now "
-                                   "marked for calculation, so calculate() runs them again. Their old results stay "
-                                   "in Output until then.")
+        out["calculation_note"] = ("These phases were not marked; they (and the phases that continue from them) are "
+                                   "now marked for calculation, so calculate() runs them. Results they already had "
+                                   "stay in Output until then and no longer match the model.")
+    if kept:
+        out["left_unmarked"] = kept
+        out["left_unmarked_note"] = ("Changed in this call, or continuing from a changed phase, but left as set with "
+                                     "ShouldCalculate false: any results they have no longer match the model.")
     if failed:
         out["mark_failed"] = failed
         out["calculation_note"] = ("Could not mark %s for calculation: calculate them explicitly "
@@ -246,25 +357,160 @@ def mark_for_calculation(g, phases):
     return out
 
 
+_COUPLED = {"ActiveInFlow": "Permeable", "Permeable": "ActiveInFlow"}
+_DRY_ACTS = ("%s takes its pore pressures from the previous phase, but Dry on an active soil cluster still acts there "
+             "(it changes the calculation).")
+_WAITS = ("%s takes its pore pressures from the previous phase: of the water conditions only Dry on an active soil "
+          "cluster acts there, so this is stored and waits for a later phase that calculates pore pressures.")
+
+
+_PARTNERS = dict(_COUPLED, Conditions="Active", Active="Conditions")
+
+
+def _remember(start, owner, name, phase):
+    """Keep the (own, applying) value of a staged property before the call's first change to it, and of the one PLAXIS
+    changes together with it."""
+
+    kind = staging.kind_of(owner) if name in _PARTNERS else None
+    paired = kind == "water_conditions" or kind == "interface" and name in _COUPLED
+    for prop in (name, _PARTNERS[name]) if paired else (name,):
+        key = (v.name_of(owner), prop, v.name_of(phase))
+        if key not in start:
+            try:
+                own = _one(staging.cell(owner, prop, phase)[0])
+                start[key] = (own, own if own is not None else _one(staging.inherited(owner, prop, phase)[0]))
+            except HelperError:
+                start[key] = (None, None)
+
+
+def _is_dry(name, value):
+    return value is False if name == "Active" else name == "Conditions" and staging.same(value, "dry")
+
+
+def _water_rule(g, planned=None):
+    """acts(owner, property, phase, dry): whether a water condition's Conditions or Active, going to or from Dry or
+    not, acts in the phase. With the previous phase's pore pressures only Dry on active soil does; everything else
+    than those two is left to _unused_note (True here). planned: {(soil, phase): Active} of a dry run."""
+
+    soils = {}
+
+    def acts(owner, name, phase, dry):
+        if name not in ("Conditions", "Active") or \
+                v.get(phase, "PorePresCalcType") != staging.PORE_PRESSURES_FROM_PREVIOUS or \
+                staging.kind_of(owner) != "water_conditions":
+            return True
+        if not dry:
+            return False
+        if not soils:
+            from .ops_inspect import soil_water
+            soils.update((v.name_of(water), soil) for _, soil, water in soil_water(g))
+        soil = soils.get(v.name_of(owner))
+        if (v.name_of(soil), v.name_of(phase)) in (planned or {}):
+            return planned[(v.name_of(soil), v.name_of(phase))] is not False
+        try:
+            return soil is None or staging.effective(soil, "Active", phase)[0] is not False
+        except HelperError:
+            return True
+    return acts
+
+
+def _phase_ignores(kind, name, phase):
+    """Why a phase does not use such a value because of how it gets its pore pressures, or None."""
+
+    in_flow = kind in ("flow_bc", "flow_model_bc") or kind == "interface" and name in ("ActiveInFlow", "Permeable")
+    # a consolidation or fully coupled phase calculates flow whatever its pore pressure type
+    if in_flow and "consolidation" not in str(v.shown(phase, "DeformCalcType") or "").lower() \
+            and "coupled" not in str(v.shown(phase, "DeformCalcType") or "").lower():
+        if v.get(phase, "PorePresCalcType") == staging.PORE_PRESSURES_FROM_PREVIOUS:
+            return ("%s takes its pore pressures from the previous phase: %s is stored but does not change them "
+                    "there." % (v.name_of(phase), name))
+        if "phreatic" in str(v.shown(phase, "PorePresCalcType") or "").lower():
+            return ("%s has a phreatic pore pressure calculation, which does not use flow boundaries or interfaces "
+                    "in flow: %s has no effect there." % (v.name_of(phase), name))
+    if kind == "water_conditions" and name not in ("Conditions", "Active") and \
+            v.get(phase, "PorePresCalcType") == staging.PORE_PRESSURES_FROM_PREVIOUS:
+        return ("%s takes its pore pressures from the previous phase: %s is stored but does not change them there."
+                % (v.name_of(phase), name))
+    return None
+
+
 def _unused_note(owner, name, phase):
-    """A note when a staged value just written is not used by the object's Behaviour/Distribution in that phase
-    (e.g. h_start while Distribution is uniform), so the change has no effect until that is set too."""
+    """A note when a staged value is not used by the object's Behaviour/Distribution in that phase (e.g. h_start
+    while Distribution is uniform), or its flow boundary is inactive, so that writing it has no effect there."""
 
     kind = staging.kind_of(owner)
-    if kind is None or staging.governs(kind, name):
+    ignored = _phase_ignores(kind, name, phase)
+    if ignored:
+        return ignored
+    if kind is None or name == "Active" or (staging.governs(kind, name) and kind != "flow_bc"):
         return None
     try:
         mode = staging.mode_at(kind, owner, phase)
     except HelperError:
         return None
-    if staging.used(kind, name, mode):
-        return None
-    if mode.get("Active") is False:
+    if kind == "flow_bc" and mode.get("Active") is False:
         return ("%s is set but not used: the boundary is inactive at %s. Activate it there (set_active) if this "
                 "value should act." % (name, v.name_of(phase)))
+    if staging.governs(kind, name) or staging.used(kind, name, mode):
+        return None
     shown = ", ".join("%s %r" % (k, mode[k]) for k in sorted(mode))
-    return ("%s is not used while %s at %s; set Behaviour/Distribution too (e.g. Distribution \"Start/end values\" "
-            "for h_start/h_end)." % (name, shown, v.name_of(phase)))
+    return "%s is not used while %s at %s; %s" % (name, shown, v.name_of(phase), _use_hint(kind, name, mode))
+
+
+def _use_hint(kind, name, mode):
+    """What to set so that an unused value is used."""
+
+    if kind == "flow_bc":
+        behaviour = staging._norm(mode.get("Behaviour"))
+        if behaviour in ("seepage", "closed"):
+            return "a %s boundary uses no values: set Behaviour (Head, Inflow or Outflow) first." % behaviour
+        if name in staging._FLOW_LIMITS:
+            return "it limits Behaviour \"Infiltration\" only."
+        if name in staging._FLOW_DISCHARGE and behaviour == "head":
+            return "discharges are used by Behaviour \"Inflow\" or \"Outflow\": set Behaviour first."
+        if name in staging._FLOW_HEAD and behaviour and behaviour != "head":
+            return "heads are used by Behaviour \"Head\": set Behaviour first."
+        if name in ("h_start", "h_end", "q_start", "q_end"):
+            return "set Distribution \"Start/end values\" too."
+        if name in ("Hinc", "Qinc", "RefPos"):
+            return "set Distribution \"Vertical increment\" (or \"Horizontal increment\") too."
+        return "set Distribution \"Uniform\" (or \"Vertical increment\") too."
+    if kind == "water_conditions":
+        return "set Conditions %s first." % ("\"Head\" or \"Custom level\"" if name == "Level" else
+                                             "\"User-defined\"")
+    if kind == "anchor":
+        return "set AdjustPrestress true too."
+    return "set a Distribution other than \"Uniform\" too (e.g. \"Linear\")."
+
+
+def _children(g):
+    """{phase name: [the phases that start from it]}."""
+
+    out = {}
+    for phase in list(v.get(g, "Phases") or []):
+        out.setdefault(v.name_of(v.get(phase, "PreviousPhase")), []).append(phase)
+    return out
+
+
+def _acts_in(owner, name, phase, children, acts=lambda owner, phase: True):
+    """The phases where a staged value written at a phase acts: that phase, or, where it is not used there, the
+    first later ones that inherit it and use it. acts(owner, phase): what _water_rule says of the change."""
+
+    if _unused_note(owner, name, phase) is None and acts(owner, phase):
+        return [phase]
+    out, waiting = [], list(children.get(v.name_of(phase), []))
+    while waiting:
+        later = waiting.pop()
+        try:
+            if staging.cell(owner, name, later)[0] is not None:
+                continue  # it has its own value from here on
+        except HelperError:
+            continue
+        if _unused_note(owner, name, later) is None and acts(owner, later):
+            out.append(later)  # the phases after it are marked with it
+        else:
+            waiting.extend(children.get(v.name_of(later), []))
+    return out
 
 
 def _set_plain(owner, name, value):
@@ -274,6 +520,9 @@ def _set_plain(owner, name, value):
         owner.setproperties(name, value)
         return "setproperties"
     except Exception as exc:
+        if v.is_staged(getattr(owner, name, None)):
+            raise HelperError("NEEDS_PHASE", "%s.%s has a value per phase: give the phase (phase on the change or on "
+                                             "the call)." % (v.name_of(owner) or "The object", name))
         raise HelperError("PLAXIS_ERROR", "PLAXIS refused %s = %r: %s" % (name, v.plain(value), plaxis_text(exc)))
 
 
@@ -857,6 +1106,47 @@ def _wanted_object(item, names):
     return not names or v.name_of(item) in names
 
 
+def _named(g, paths):
+    """The objects' own names for the paths given ("Soil_2_2.WaterConditions" -> "WaterConditions_2_2")."""
+
+    out = set()
+    for path in paths or []:
+        name = path
+        if "." in str(path):
+            try:
+                name = v.name_of(v.resolve(g, path)) or path
+            except HelperError:
+                pass
+        out.add(name)
+    return out
+
+
+def _with_water(g, names, chosen):
+    """Add to names the water conditions of the soil clusters named, when water conditions are among the kinds
+    chosen (they are objects of their own, with names that need not match); returns {soil: its water conditions}."""
+
+    if not names or "water_conditions" not in [kind for kind, _, _ in chosen]:
+        return {}
+    from .ops_inspect import soil_water
+    added = {v.name_of(soil): v.name_of(water) for _, soil, water in soil_water(g)
+             if v.name_of(soil) in names and v.name_of(water) not in names}
+    names.update(added.values())
+    return added
+
+
+def _objects_note(g, asked, found, added):
+    """What to report about the objects asked for: the water conditions added, the names that matched nothing."""
+
+    out = {"water_conditions_included": added} if added else {}
+    missing = sorted(n for n in asked if n not in found and n not in added)
+    if missing:
+        out["objects_not_found"] = missing
+        out["objects_note"] = ("No object of the kinds compared has these names. In staged construction a line's "
+                               "plate or interface is a piece with its own name (Plate_1_1): list_objects(kind=..., "
+                               "phase=...) shows them.")
+    return out
+
+
 def copy_staging(s, args):
     """Make target phases match a source phase's staged values (all kinds, or some; all objects, or some)."""
 
@@ -869,7 +1159,6 @@ def copy_staging(s, args):
     for name in target_names:
         find_phase(s.g, name)
     chosen = staging.selection(args.get("kinds"), args.get("properties"))
-    names = set(args.get("objects") or [])
     dry_run = bool(args.get("dry_run"))
     fill_inherited = bool(args.get("fill_inherited"))
 
@@ -877,6 +1166,9 @@ def copy_staging(s, args):
         source = find_phase(g, source_name)
         targets = [find_phase(g, n) for n in target_names]
         parents = {}
+        names = _named(g, args.get("objects"))
+        asked, matched, written, planned = set(names), set(), [], {}
+        added = _with_water(g, names, chosen)
         report = {"from_phase": v.name_of(source), "to_phases": [v.name_of(t) for t in targets], "dry_run": dry_run,
                   "compared": 0, "changes": [], "failures": [], "left_inherited": 0, "missing": [], "not_used": 0}
         if not dry_run:
@@ -885,6 +1177,7 @@ def copy_staging(s, args):
             for item in staging.objects(g, kind, collections):
                 if not _wanted_object(item, names):
                     continue
+                matched.add(v.name_of(item))
                 mode = {}  # the source phase's Behaviour/Distribution: values it does not use are not copied
                 for prop in staging.props_of(item, props):
                     job.check_cancel()
@@ -903,7 +1196,7 @@ def copy_staging(s, args):
                         continue
                     for target in targets:
                         report["compared"] += 1
-                        own = staging.cell(item, prop, target)[0]
+                        own = current = staging.cell(item, prop, target)[0]
                         if own is None:
                             current = staging.inherited(item, prop, target, parents)[0]
                             if staging.same(current, value) and not fill_inherited:
@@ -926,13 +1219,41 @@ def copy_staging(s, args):
                                 report["failures"].append(change)
                                 continue
                         report["changes"].append(change)
+                        if kind == "soil" and prop == "Active":
+                            planned[(v.name_of(item), v.name_of(target))] = value
+                        written.append((kind, item, prop, target, _is_dry(prop, value) or _is_dry(prop, current)))
+        report.update(_objects_note(g, asked, matched, added))
         report["change_count"] = len(report["changes"])
         if len(report["changes"]) > 200:
             report["changes"] = report["changes"][:200]
             report["changes_truncated"] = True
+        water_acts = _water_rule(g, planned)
+        idle = {}
+        for kind, item, prop, target, dry in written:
+            if kind in staging.WATER_KINDS + ("interface",) and (
+                    not water_acts(item, prop, target, dry) or _phase_ignores(kind, prop, target)):
+                idle.setdefault(v.name_of(target), {}).setdefault("%s.%s" % (kind, prop), []).append(v.name_of(item))
+        if idle:
+            report["without_effect"] = dict((name, dict((key, len(items)) for key, items in found.items()))
+                                            for name, found in idle.items())
+            report["without_effect_note"] = (
+                "Number of values per phase that %s stored but do not act there, because of how the phase gets its "
+                "pore pressures (from the previous phase, or a phreatic calculation); later phases that inherit them "
+                "can use them." % ("would be" if dry_run else "are"))
         if not dry_run and report["changes"]:
-            report.update(mark_for_calculation(g, [t for t in targets
-                                                   if any(c["phase"] == v.name_of(t) for c in report["changes"])]))
+            job.current = {"checking": "which phases need calculating again"}
+            children, acting = _children(g), {}
+            for _, item, prop, target, dry in written:
+                if v.name_of(target) not in acting:  # one value that acts is enough to mark the phase
+                    for phase in _acts_in(item, prop, target, children,
+                                          lambda owner, at: water_acts(owner, prop, at, dry)):
+                        acting[v.name_of(phase)] = phase
+            report.update(mark_for_calculation(g, list(acting.values())))
+        if dry_run and any((c["kind"], c["property"]) in (("water_conditions", "Active"), ("interface", "Permeable"))
+                           for c in report["changes"]):
+            report["dry_run_note"] = ("PLAXIS sets some values with others (a water condition's Active with its "
+                                      "Conditions, an interface's Permeable with its ActiveInFlow), so the real run can "
+                                      "list fewer changes.")
         report["note"] = ("Unset (null) target values that already inherit the right value are left alone "
                           "(left_inherited); fill_inherited=true writes them too. not_used counts values the "
                           "source phase does not use and so are not copied: e.g. Pref/Pinc/RefPos/Level of water "
@@ -992,17 +1313,20 @@ def compare_phases(s, args):
     find_phase(s.g, a_name)
     find_phase(s.g, b_name)
     chosen = staging.selection(args.get("kinds"), args.get("properties"))
-    names = set(args.get("objects") or [])
 
     def runner(server, g, job):
         a, b = find_phase(g, a_name), find_phase(g, b_name)
         parents = {}
+        names = _named(g, args.get("objects"))
+        asked, matched = set(names), set()
+        added = _with_water(g, names, chosen)
         diffs, water_ignored, compared = [], 0, 0
         ignore_water = v.get(b, "PorePresCalcType") == staging.PORE_PRESSURES_FROM_PREVIOUS
         for kind, collections, props in chosen:
             for item in staging.objects(g, kind, collections):
                 if not _wanted_object(item, names):
                     continue
+                matched.add(v.name_of(item))
                 mode_a, mode_b = {}, {}
                 for prop in staging.props_of(item, props):
                     job.check_cancel()
@@ -1035,6 +1359,7 @@ def compare_phases(s, args):
         settings = settings_differences(a, b)
         out = {"phase_a": v.name_of(a), "phase_b": v.name_of(b), "compared": compared,
                "difference_count": len(diffs), "differences": diffs[:300], "settings": settings}
+        out.update(_objects_note(g, asked, matched, added))
         if any(NOT_USED_TEXT in (d.get(v.name_of(a)), d.get(v.name_of(b))) for d in diffs if isinstance(d, dict)):
             out["not_used_note"] = ("\"(not used)\": the object does not use that value in that phase (its "
                                     "Behaviour/Distribution or Conditions does not use it, or the flow boundary is "

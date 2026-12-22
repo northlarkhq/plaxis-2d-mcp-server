@@ -8,6 +8,7 @@ from .errors import HelperError, from_plaxis
 from .session import READ, WRITE
 from . import staging
 from . import values as v
+from . import water_check as water
 from .ops_inspect import find_phase
 
 LINKS_KEY = "plaxis_2d_mcp_material_links"
@@ -44,7 +45,7 @@ def _tree_order(phases, parent_of):
 def _phase_chain(s, args):
     names = args.get("phases") or "all"
     chosen = staging.selection(args.get("kinds"))
-    shown = int(args.get("max_differences") or 25)
+    shown = 25 if args.get("max_differences") is None else max(0, int(args["max_differences"]))
 
     def runner(server, g, job):
         phases = list(g.Phases)
@@ -55,7 +56,11 @@ def _phase_chain(s, args):
         audited = sorted(audited, key=lambda p: tree.get(v.name_of(p), 1e9))
         cells = []  # (kind, item, prop)
         governed_by = {}  # cell index -> {governing property: its cell index} (same object)
-        for kind, collections, props in chosen:
+        aux = set()  # cells read only for the water check (kinds left their kind out): never compared or counted
+        chosen_kinds = [kind for kind, _, _ in chosen]
+        extra = [(kind, collections, water.PROPS[kind]) for kind, collections, _ in staging.selection()
+                 if kind in water.PROPS and kind not in chosen_kinds]
+        for kind, collections, props in list(chosen) + extra:
             for item in staging.objects(g, kind, collections):
                 governing = {}
                 for prop in staging.props_of(item, props):
@@ -63,6 +68,8 @@ def _phase_chain(s, args):
                         governing[prop] = len(cells)
                     elif governing:
                         governed_by[len(cells)] = dict(governing)
+                    if kind not in chosen_kinds:
+                        aux.add(len(cells))
                     cells.append((kind, item, prop))
         cache, unreadable, applied = {}, {}, {}
 
@@ -75,7 +82,8 @@ def _phase_chain(s, args):
                     cache[key] = staging.cell(item, prop, by_name[name])[0]
                 except HelperError:
                     cache[key] = None
-                    unreadable[name] = unreadable.get(name, 0) + 1
+                    if index not in aux:
+                        unreadable[name] = unreadable.get(name, 0) + 1
             return cache[key]
 
         def value(name, index):
@@ -99,6 +107,10 @@ def _phase_chain(s, args):
             applied[key] = found
             return found
 
+        def values_for(name):
+            """Every compared value at a phase; those only the water check needs are read when it asks for them."""
+            return [None if i in aux else value(name, i) for i in range(len(cells))]
+
         # the audited phases and their parents are read in full; older phases only where a value is inherited
         full = []
         for phase in audited:
@@ -108,9 +120,11 @@ def _phase_chain(s, args):
         effective = {}
         for position, name in enumerate(full):
             job.current = {"reading": name, "phase": "%d of %d" % (position + 1, len(full)), "values": len(cells)}
-            effective[name] = [value(name, i) for i in range(len(cells))]
-        own_unset = dict((name, sum(1 for i in range(len(cells)) if (name, i) in cache and cache[(name, i)] is None))
+            effective[name] = values_for(name)
+        own_unset = dict((name, sum(1 for i in range(len(cells))
+                                    if i not in aux and (name, i) in cache and cache[(name, i)] is None))
                          for name in full)
+        older = sum(1 for (name, i) in cache if name not in full and i not in aux)  # the water check reads more
 
         def uses_previous_pressures(name):
             return v.get(by_name[name], "PorePresCalcType") == staging.PORE_PRESSURES_FROM_PREVIOUS
@@ -123,14 +137,14 @@ def _phase_chain(s, args):
 
         def values_of(name):
             if name not in effective:
-                effective[name] = [value(name, i) for i in range(len(cells))]
+                effective[name] = values_for(name)
             return effective[name]
 
         def diffs(a, b, ignore_water):
             out = []
             first, second = values_of(a), values_of(b)
             for index, (kind, item, prop) in enumerate(cells):
-                if ignore_water and kind in WATER_KINDS:
+                if index in aux or (ignore_water and kind in WATER_KINDS):
                     continue
                 if not staging.same(first[index], second[index]):
                     off = active_of.get(index)
@@ -146,140 +160,15 @@ def _phase_chain(s, args):
             if kind == "flow_bc" and prop in ("Behaviour", "Distribution") and v.name_of(item) in _flow_active:
                 active_of[i] = _flow_active[v.name_of(item)]
 
-        # active soil clusters whose water conditions are Dry: wrong below the water level or excavation head
-        soil_cell, water_cell = {}, {}
-        for index, (kind, item, prop) in enumerate(cells):
-            if kind == "soil" and prop == "Active":
-                soil_cell[v.name_of(item)] = index
-            elif kind == "water_conditions" and prop == "Conditions":
-                water_cell[v.name_of(item)] = index
-        pairs = []
-        if soil_cell and water_cell:
-            from .ops_inspect import soil_water, bounding_box
-            for _, soil, water in soil_water(g):
-                if v.name_of(soil) in soil_cell and v.name_of(water) in water_cell:
-                    pairs.append((soil, soil_cell[v.name_of(soil)], water_cell[v.name_of(water)]))
-        boxes = {}
-
-        def dry_active(name):
-            out = []
-            for soil, si, wi in pairs:
-                if values_of(name)[si] is True and staging.same(values_of(name)[wi], "dry"):
-                    key = v.name_of(soil)
-                    if key not in boxes:
-                        try:
-                            boxes[key] = bounding_box(soil)
-                        except Exception:
-                            boxes[key] = None
-                    box = boxes[key] or {}
-                    out.append({"soil": key, "y": [box.get("ymin"), box.get("ymax")],
-                                "x": [box.get("xmin"), box.get("xmax")]})
-            return out
-
-        # horizontal Head boundaries whose head differs from their own level (e.g. an excavation surface left at an
-        # old level after its line moved, or set to the wrong level)
-        flow_cells = {}
-        for index, (kind, item, prop) in enumerate(cells):
-            if kind == "flow_bc" and prop in ("Active", "Behaviour", "Distribution", "Href"):
-                flow_cells.setdefault(v.name_of(item), [item, {}])[1][prop] = index
-        levels = {}
-
-        def head_level(name):
-            out = []
-            for bc, (item, idx) in flow_cells.items():
-                if len(idx) < 4:
-                    continue
-                current = values_of(name)
-                if current[idx["Active"]] is not True or not staging.same(current[idx["Behaviour"]], "head") or \
-                        not staging.same(current[idx["Distribution"]], "uniform"):
-                    continue
-                href = current[idx["Href"]]
-                if not isinstance(href, (int, float)):
-                    continue
-                if bc not in levels:
-                    try:
-                        ys = [staging.cell(item, end, by_name[name])[0] for end in ("y_start", "y_end")]
-                        xs = [staging.cell(item, end, by_name[name])[0] for end in ("x_start", "x_end")]
-                        levels[bc] = (ys, xs)
-                    except Exception:
-                        levels[bc] = None
-                if not levels[bc]:
-                    continue
-                ys, xs = levels[bc]
-                if None in ys or abs(ys[0] - ys[1]) > 1e-6 or abs(href - ys[0]) <= 0.01:
-                    continue
-                out.append({"flow_bc": bc, "Href": href, "segment_y": ys[0], "x": xs})
-            return out
-
-        soil_items = {}
-        for index, (kind, item, prop) in enumerate(cells):
-            if kind == "soil" and prop == "Active":
-                soil_items[v.name_of(item)] = (item, index)
-
-        def box_of(name):
-            if name not in boxes:
-                try:
-                    from .ops_inspect import bounding_box as _box
-                    boxes[name] = _box(soil_items[name][0])
-                except Exception:
-                    boxes[name] = None
-            return boxes[name] or {}
-
-        def segment(bc, item, phase_name):
-            if bc not in levels:
-                try:
-                    ys = [staging.cell(item, end, by_name[phase_name])[0] for end in ("y_start", "y_end")]
-                    xs = [staging.cell(item, end, by_name[phase_name])[0] for end in ("x_start", "x_end")]
-                    levels[bc] = (ys, xs)
-                except Exception:
-                    levels[bc] = None
-            return levels[bc]
-
-        def excavation_heads(name, parent):
-            """For a steady-state phase that excavates clusters: (no Head boundary at the new level, Head boundaries
-            still active above it within the excavated width)."""
-            phase = by_name[name]
-            if "steady" not in str(v.shown(phase, "PorePresCalcType") or "").lower():
-                return None, None
-            dug = [s for s, (_, i) in soil_items.items() if values_of(parent)[i] is True and values_of(name)[i] is False]
-            dug_boxes = [box_of(s) for s in dug]
-            bottoms = [b.get("ymin") for b in dug_boxes if isinstance(b.get("ymin"), (int, float))]
-            if not bottoms:
-                return None, None
-            level = min(bottoms)
-            xs_dug = [x for b in dug_boxes for x in (b.get("xmin"), b.get("xmax")) if isinstance(x, (int, float))]
-            current = values_of(name)
-            at_level, above = False, []
-            for bc, (item, idx) in flow_cells.items():
-                if "Active" not in idx or "Behaviour" not in idx:
-                    continue
-                if current[idx["Active"]] is not True or not staging.same(current[idx["Behaviour"]], "head"):
-                    continue
-                seg = segment(bc, item, name)
-                if not seg or None in seg[0]:
-                    continue
-                ys, xs = seg
-                if abs(ys[0] - level) <= 0.01 and abs(ys[1] - level) <= 0.01:
-                    at_level = True
-                elif xs_dug and None not in xs and min(ys) > level + 0.01 and \
-                        min(xs) < max(xs_dug) - 0.01 and max(xs) > min(xs_dug) + 0.01:
-                    href = current[idx["Href"]] if "Href" in idx else None
-                    above.append({"flow_bc": bc, "segment_y": ys, "x": xs, "Href": href})
-            missing = None if at_level else {
-                "excavated": dug, "level": level,
-                "note": "No active Head boundary on the new excavation level: the excavation surface gets no head "
-                        "in this steady-state phase."}
-            stale = {"level": level, "boundaries": above,
-                     "note": "Active Head boundaries above this phase's excavation level, within the excavated width: "
-                             "usually the previous excavation surface's boundary left switched on. Switch it off "
-                             "unless it is meant to act here."} if above else None
-            return missing, stale
+        water_findings = water.build(g, cells, value, by_name, parent_of)
+        compares_water = any(kind in WATER_KINDS for kind in chosen_kinds)
 
         report, flagged, water_flagged = [], [], []
         for phase in audited:
             name = v.name_of(phase)
             parent = parent_of.get(name)
-            row = {"phase": name, "identification": v.plain(v.get(phase, "Identification")), "previous_phase": parent}
+            row = {"phase": name, "identification": v.plain(v.get(phase, "Identification")), "previous_phase": parent,
+                   "pore_pressures": v.plain(v.shown(phase, "PorePresCalcType"))}
             if parent is None or parent not in effective:
                 row["note"] = "No previous phase."
                 report.append(row)
@@ -289,8 +178,7 @@ def _phase_chain(s, args):
             water_from = parent
             if not ignore_water:
                 source = water_source(parent)
-                if source and source != parent:
-                    values_of(source)
+                if compares_water and source and source != parent:
                     water_from = source
                     found = [i for i in found if cells[i][0] not in WATER_KINDS] + \
                         [i for i in diffs(source, name, False) if cells[i][0] in WATER_KINDS]
@@ -299,21 +187,18 @@ def _phase_chain(s, args):
                         "%s takes its pore pressures from the previous phase, so water values (water conditions, flow "
                         "boundaries) are compared with %s, the last phase that calculated them; \"previous\" for "
                         "those is %s's value." % (parent, source, source))
-                dry = dry_active(name)
-                if dry:
-                    row["active_dry_clusters"] = dry
-                levels_off = head_level(name)
-                if levels_off:
-                    row["head_not_at_segment_level"] = levels_off
-                missing, stale = excavation_heads(name, parent)
-                if missing:
-                    row["no_head_at_excavation_level"] = missing
-                if stale:
-                    row["head_above_excavation_level"] = stale
-                if dry or levels_off or missing or stale:
-                    water_flagged.append(name)
             else:
                 row["water_note"] = "Takes its pore pressures from the previous phase: water values not compared."
+                dug = [v.name_of(cells[i][1]) for i in found if cells[i][0] == "soil" and cells[i][2] == "Active"
+                       and values_of(parent)[i] is True and values_of(name)[i] is False]
+                if dug:
+                    row["water_note"] += (" Soil is dug in this phase (%s): the pore pressures around it stay as "
+                                          "before the dig until a later phase calculates them." % ", ".join(dug))
+            found_water = water_findings(name)
+            if found_water:
+                row.update(found_water)
+                if set(found_water) != {"placed_dry"}:
+                    water_flagged.append(name)
             row["inherited"] = own_unset.get(name, 0)
             if unreadable.get(name):
                 row["unreadable"] = unreadable[name]
@@ -366,30 +251,20 @@ def _phase_chain(s, args):
                                                  "before they were installed: then the flag is expected." % best[0]}
                 flagged.append(name)
             report.append(row)
-        return {"check": "phase_chain", "phases_checked": len(audited), "values_per_phase": len(cells),
+        return {"check": "phase_chain", "phases_checked": len(audited), "values_per_phase": len(cells) - len(aux),
                 "phases_read_in_full": len(full),
-                "older_values_read": sum(1 for (phase_name, _) in cache if phase_name not in full),
+                "older_values_read": older,
                 "phases": report, "flagged": flagged,
                 "water_check": water_flagged,
-                "water_check_note": ("Phases that calculate pore pressures with active soil clusters set Dry "
-                                     "(active_dry_clusters, with their x and y extent). Dry is right only for soil "
-                                     "above the phase's water level or excavation head; an active cluster at or "
-                                     "below it should be Global level (or Head). head_not_at_segment_level: active "
-                                     "horizontal Head boundaries (uniform) whose head is not their own level; right "
-                                     "for an excavation surface only when the head equals the excavation level, so "
-                                     "check each one (a water table below the ground surface is a valid reason). "
-                                     "no_head_at_excavation_level: a steady-state phase that excavates clusters "
-                                     "without an active Head boundary at the new excavation level. "
-                                     "head_above_excavation_level: in such a phase, active Head boundaries above the "
-                                     "new level within the excavated width (e.g. the previous excavation surface's "
-                                     "boundary left on). water_check names "
-                                     "the phases; the details are in each phase's entry."),
+                "water_check_note": water.NOTE if water_flagged else "Nothing found.",
                 "note": "Values compared are those that apply in each phase (own, or inherited through "
                         "PreviousPhase). \"(not used)\": a value the object does not use in that phase: one its "
                         "Behaviour or Distribution does not use (e.g. Href under start/end values), or any value of "
                         "an inactive flow boundary; it is not compared."}
 
-    return s.start_job("check_phase_chain", {"phases": names}, runner, exclusive=True)
+    echo = {"phases": names}
+    echo.update({k: args[k] for k in ("kinds", "max_differences") if args.get(k) is not None})
+    return s.start_job("check_phase_chain", echo, runner, exclusive=True)
 
 
 # -- design approaches ------------------------------------------------------------------------------------

@@ -9,6 +9,7 @@ from . import values as v
 # "?" is read only on objects that have it.
 _FLOW_HEAD = ("Href", "Hinc", "h_start", "h_end")
 _BOUNDARIES = ("BoundaryXMin", "BoundaryXMax", "BoundaryYMin", "BoundaryYMax")
+_FLOW_LIMITS = ("HeadMinimum", "HeadMaximum")  # the pore pressure heads that limit an infiltration
 _FLOW_DISCHARGE = ("Discharge", "Qref", "Qinc", "q_start", "q_end")
 CATALOG = (
     ("soil", ("Soils",), ("Active", "Material")),
@@ -16,7 +17,7 @@ CATALOG = (
     ("global_water", ("=Water",), ("GlobalWaterLevel",)),
     ("flow_model_bc", ("=GroundwaterFlow",), _BOUNDARIES),
     ("deformation_bc", ("=Deformations",), ("UseDefaultFixities",) + _BOUNDARIES),
-    # Level is used by "Head", Pref/Pinc/RefPos by "User-defined" (e.g. a tunnel's grout pressure)
+    # Level is used by "Head" and "Custom level", Pref/Pinc/RefPos by "User-defined" (e.g. a tunnel's grout pressure)
     ("water_conditions", None, ("Conditions", "Active", "Level?", "Pref?", "Pinc?", "RefPos?")),
     ("flow_bc", ("GroundwaterFlowBCs",), ("Active", "Behaviour", "Distribution") + _FLOW_HEAD + ("RefPos",) +
      _FLOW_DISCHARGE),
@@ -88,15 +89,20 @@ def used(kind, prop, mode):
     "Distribution": ...} as read). Unknown or unread modes count as used, so nothing is hidden by a guess.
 
     Flow boundaries: "Head" uses heads, the inflow/outflow-type behaviours use discharges, seepage and closed use
-    neither; "Uniform" uses Href (Discharge/Qref), "Start/end values" h_start/h_end (q_start/q_end), "Increment"
-    Href, Hinc and RefPos (Qref, Qinc, RefPos). Line loads and displacements: the *_end values only when the
+    neither; "Uniform" uses Href (Discharge/Qref), "Start/end values" h_start/h_end (q_start/q_end), "Vertical
+    increment"/"Horizontal increment" Href, Hinc and RefPos (Qref, Qinc, RefPos). An inactive boundary uses none of
+    its values; other values (TimeDependency ...) count as used. Line loads and displacements: the *_end values only when the
     distribution is not uniform."""
 
     if governs(kind, prop):
         return True
     if kind == "flow_bc":
         if mode.get("Active") is False:
-            return False  # an inactive boundary acts on nothing: its heads and discharges are not used
+            return False  # an inactive boundary acts on nothing: none of its values is used
+        if prop in _FLOW_LIMITS:
+            return _norm(mode.get("Behaviour")) in ("", "infiltration")
+        if prop not in _FLOW_HEAD and prop not in _FLOW_DISCHARGE and prop != "RefPos":
+            return True  # TimeDependency, HeadFunction ...: not judged here
         behaviour, distribution = _norm(mode.get("Behaviour")), _norm(mode.get("Distribution"))
         if behaviour in ("seepage", "closed"):
             return False
@@ -115,7 +121,7 @@ def used(kind, prop, mode):
         conditions = _norm(mode.get("Conditions"))
         if not conditions:
             return True
-        return conditions == "head" if prop == "Level" else conditions in ("userdefined", "user-defined")
+        return conditions in ("head", "customlevel") if prop == "Level" else conditions.startswith("user")
     if kind == "anchor" and prop == "PrestressForce":  # the prestress acts only where it is adjusted
         return mode.get("AdjustPrestress") is not False
     if kind in ("line_load", "line_displacement") and prop.endswith("_end"):
@@ -136,8 +142,12 @@ def kind_of(item):
         return "line_load"
     if {"Distribution", "ux_start"} <= names or {"Distribution", "uy_start"} <= names:
         return "line_displacement"
-    if {"Conditions", "Pref", "Pinc", "RefPos"} <= names:
+    if "Conditions" in names:
         return "water_conditions"
+    if "ActiveInFlow" in names:
+        return "interface"
+    if "BoundaryXMin" in names and v.name_of(item) == "GroundwaterFlow":  # Deformations has the same members
+        return "flow_model_bc"
     if {"AdjustPrestress", "PrestressForce"} <= names:
         return "anchor"
     return None
@@ -277,8 +287,10 @@ def write(g, item, prop_name, phase, value):
             g.set([getattr(item, prop_name)], phase, value)
             return "set"
         except Exception as second:
-            raise HelperError("PLAXIS_ERROR", "PLAXIS refused %s.%s at %s: %s (and the grouped form: %s)."
-                              % (v.name_of(item), prop_name, v.name_of(phase), _text(first), _text(second)))
+            texts = [_text(first), _text(second)]
+            raise HelperError("PLAXIS_ERROR", "PLAXIS refused %s.%s at %s: %s%s" % (
+                v.name_of(item), prop_name, v.name_of(phase), texts[0],
+                "" if texts[0] == texts[1] else " (and the grouped form: %s)." % texts[1]))
 
 
 def _text(exc):

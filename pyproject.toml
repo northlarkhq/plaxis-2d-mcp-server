@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "plaxis-2d-mcp-server"
-version = "0.1.3"
+version = "0.1.4"
 description = "Unofficial MCP server that lets an AI assistant drive PLAXIS 2D Input and Output through their remote scripting servers."
 readme = "README.md"
 license = "MIT"
